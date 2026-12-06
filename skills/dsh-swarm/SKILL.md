@@ -18,7 +18,11 @@ description: >-
    - 若因尚未重启客户端导致当前对话暂未注入新插件工具声明，直接通过终端调用等价共享守护 CLI（插件目录通常位于 `~/.gemini/config/plugins/dsh-swarm`，以下以 `<PLUGIN_ROOT>` 代指；Windows PowerShell 下请用位置参数 `--key value` 或通过 stdin `-` 传 JSON，避免引号被剥离）：
      `node "<PLUGIN_ROOT>/dist/cli.mjs" status`
      或 `@' ...JSON... '@ | node "<PLUGIN_ROOT>/dist/cli.mjs" -`（两者连接同一后台守护进程，状态与官方 UI 100% 互通）。
-3. **一次性拉起并等待全员收敛**：依次 `add` 所有异构 Worker（显式传 `workspaceRoot`）后，调用一次 `wait`（如 `timeoutSec: 360`），不要高频轮询 `status`。
+3. **异步休眠等待 & 上下文继承（还原官方 `swarm_wait` + `fork` 体验）**：
+   - **上下文继承与项目规范**：`add` 支持传 `fork: "coordinator"`（自动从当前 Antigravity 会话抽取最新诉求与已定决策）或 `fork: "<worker>"`（交接队友进度），同时系统会自动探测注入工作区的 `AGENTS.md` / `CLAUDE.md`（也可通过 `contextFiles` 追加参考文档）。
+   - **异步后台等待（强烈推荐用于多阶段/长耗时任务）**：一次性 `add` 所有异构 Worker（显式传 `workspaceRoot`）后，不要阻塞轮询 `status`；请直接通过 `run_command`（`WaitMsBeforeAsync: 500`，`NotificationTimeoutSeconds: 1800`）在后台挂起：
+     `node "<PLUGIN_ROOT>/dist/cli.mjs" wait --timeoutSec 1800`
+     随后**立刻停止调用工具结束本回合进入休眠（0 Token，用户随时可插话）**；一旦全员收敛、或有成员 `@coordinator` 求助、或后台看门狗发现进程静默超过 5 分钟发出告警，系统都会自动唤醒主控！（短小快任务也可直接调用一次 `dsh_swarm(action="wait", timeoutSec=300)`）。
 4. **收尾合并与结案**：`share` / `branch` 模式下的成果在全员 `waiting` 后通过 `merge` 合并回主工作区；全部合并与验收通过后，调用 `action="finish"`（可传 `content` 摘要）向看板发布 `[done]` 结案帖，即可让官方原装 `Swarm` 面板的 `Running` 卡片清零、全部任务标记为 `✓ Done` 并保留完整复盘现场（无需调用 `kill`）。
 5. **尊重用户模型分配策略**：插件支持全局「模型策略」（`action="policy"`，或在「DSH 蜂群」交互面板的「模型策略」标签页切换）：
    - **自动**（默认）或某角色设为 **auto**：由 Agent 根据任务复杂度自主选择最适合的 `dsh` 模型；

@@ -109,6 +109,14 @@ const DSH_SWARM_INPUT_SHAPE = {
     .enum(["default", "off", "low", "medium", "high", "max"])
     .optional()
     .describe("蜂群级临时推理强度覆写（default 跟随模型默认）"),
+  fork: z
+    .string()
+    .optional()
+    .describe("可选：传 coordinator 自动继承当前主对话高信号上下文，或传现有成员名继承其交付与轨迹"),
+  contextFiles: z
+    .array(z.string())
+    .optional()
+    .describe("可选：额外注入 Worker 系统提示的规范/文档路径列表（默认还会自动探测工作区 AGENTS.md 与 CLAUDE.md）"),
   overridePolicy: z
     .boolean()
     .optional()
@@ -150,9 +158,13 @@ const DSH_SWARM_INPUT_SHAPE = {
   timeoutSec: z
     .number()
     .min(1)
-    .max(600)
+    .max(3600)
     .optional()
-    .describe("action=wait 时的最长等待秒数，默认 180"),
+    .describe("action=wait 时的最长等待秒数，默认 180（异步后台等待可传 1800~3600）"),
+  wakeOnCoordinator: z
+    .boolean()
+    .optional()
+    .describe("action=wait 时是否在任意成员/看门狗 @coordinator 时提前唤醒退出，默认 true"),
   maxAutoWakes: z
     .number()
     .int()
@@ -370,6 +382,8 @@ async function main(): Promise<void> {
         model: z.string().optional(),
         imageOverride: z.enum(["default", "on", "off"]).optional(),
         thinkingEffort: z.enum(["default", "off", "low", "medium", "high", "max"]).optional(),
+        fork: z.string().optional(),
+        contextFiles: z.array(z.string()).optional(),
         workspace: z.enum(["inherit", "share", "branch"]).optional(),
         workspaceRoot: z.string().optional(),
       },

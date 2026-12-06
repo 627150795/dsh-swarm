@@ -42,9 +42,14 @@ function parseInputArgs(argv: string[]): Record<string, unknown> {
     if (val === undefined) continue;
     if (key === "n" || key === "timeoutSec" || key === "maxAutoWakes") {
       out[key] = Number(val);
-    } else if (key === "overridePolicy") {
+    } else if (key === "overridePolicy" || key === "wakeOnCoordinator") {
       out[key] = val === "true";
-    } else if (key === "tasks" || key === "plan" || key === "roleModels") {
+    } else if (
+      key === "tasks" ||
+      key === "plan" ||
+      key === "roleModels" ||
+      key === "contextFiles"
+    ) {
       out[key] = JSON.parse(cleanJson(val));
     } else {
       out[key] = val;

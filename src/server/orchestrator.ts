@@ -6,6 +6,11 @@ import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import yaml from "js-yaml";
 import {
+  buildCoordinatorForkContext,
+  buildWorkerForkContext,
+  buildWorkspaceRulesContext,
+} from "./context-builder.js";
+import {
   loadDshCatalog,
   resolveModelSelection,
 } from "./dsh-catalog.js";
@@ -80,6 +85,9 @@ export class SwarmOrchestrator {
   private activeSwarm: SwarmState;
   private swarmsCache = new Map<string, SwarmState>();
   private runningChildren = new Map<string, ChildProcess>(); // key: `${swarmId}:${workerName}`
+  private workerLastEventAt = new Map<string, number>();
+  private workerStallAlerted = new Set<string>();
+  private watchdogTimer: NodeJS.Timeout | null = null;
   private idleWaiters = new Set<() => void>();
   private defaultWorkspaceRoot: string;
   private ownsDaemonFile = false;
@@ -138,10 +146,47 @@ export class SwarmOrchestrator {
     }
     this.httpServer = server;
     this.internalApiUrl = `http://127.0.0.1:${address.port}`;
+    this.startWatchdog();
     if (options?.writeDaemonFile) {
       this.writeDaemonInfo();
     }
     return this.internalApiUrl;
+  }
+
+  private startWatchdog(): void {
+    if (this.watchdogTimer) return;
+    const stallMs = Math.max(
+      30_000,
+      Number(process.env.DSH_SWARM_STALL_TIMEOUT_SEC || 300) * 1000,
+    );
+    this.watchdogTimer = setInterval(() => {
+      const now = Date.now();
+      for (const [key, child] of this.runningChildren.entries()) {
+        if (child.killed || child.exitCode !== null) continue;
+        const sep = key.indexOf(":");
+        if (sep <= 0) continue;
+        const swarmId = key.slice(0, sep);
+        const workerName = key.slice(sep + 1);
+        const swarm = this.swarmsCache.get(swarmId) ?? (this.activeSwarm.id === swarmId ? this.activeSwarm : undefined);
+        const worker = swarm?.workers[workerName];
+        if (!swarm || !worker || worker.status !== "working") continue;
+        const lastAt = this.workerLastEventAt.get(key) ?? worker.updatedAt ?? now;
+        if (now - lastAt >= stallMs && !this.workerStallAlerted.has(key)) {
+          this.workerStallAlerted.add(key);
+          const idleSec = Math.round((now - lastAt) / 1000);
+          worker.currentActivity = `疑似静默卡顿（已 ${idleSec}s 无输出，已通知 @coordinator）`;
+          this.pushTrace(worker, "system", `看门狗告警：已静默 ${idleSec}s 无输出`);
+          this.appendMessage(swarm, {
+            author: "system",
+            authorKind: "system",
+            content: `⚠️ [Watchdog] @coordinator 成员 @${worker.name} 已连续 ${idleSec}s 未产生任何新事件，当前活动: ${worker.currentActivity}；建议检查或中断重试。`,
+            autoWake: false,
+          });
+          saveSwarmState(swarm);
+        }
+      }
+    }, 30_000);
+    this.watchdogTimer.unref?.();
   }
 
   private writeDaemonInfo(): void {
@@ -163,6 +208,10 @@ export class SwarmOrchestrator {
   }
 
   async close(): Promise<void> {
+    if (this.watchdogTimer) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
     if (this.ownsDaemonFile) {
       try {
         if (existsSync(DAEMON_INFO_PATH)) {
@@ -402,6 +451,8 @@ export class SwarmOrchestrator {
     provider?: string;
     imageOverride?: WorkerImageOverride;
     thinkingEffort?: string;
+    fork?: string;
+    contextFiles?: string[];
     workspace?: WorkspaceMode;
     workspaceRoot?: string;
     author?: string;
@@ -447,6 +498,27 @@ export class SwarmOrchestrator {
     const mode: WorkspaceMode = options.workspace ?? "inherit";
     const prep = await prepareWorkspace(swarm.workspaceRoot, swarm.id, name, mode);
 
+    const contextChunks: string[] = [];
+    const forkSource = options.fork?.trim();
+    if (forkSource) {
+      if (forkSource.toLowerCase() === "coordinator") {
+        const ctx = buildCoordinatorForkContext(swarm.conversationId);
+        if (ctx) contextChunks.push(ctx);
+      } else {
+        const ctx = buildWorkerForkContext(swarm, forkSource);
+        if (ctx) contextChunks.push(ctx);
+      }
+    }
+    const cleanContextFiles = (options.contextFiles ?? [])
+      .map((item) => item.trim())
+      .filter(Boolean);
+    const rulesCtx = buildWorkspaceRulesContext(
+      prep.workspaceDir,
+      cleanContextFiles.length > 0 ? cleanContextFiles : undefined,
+    );
+    if (rulesCtx) contextChunks.push(rulesCtx);
+    const mergedContext = contextChunks.join("\n\n").slice(0, 7500);
+
     const now = Date.now();
     const worker: WorkerState = {
       name,
@@ -464,6 +536,9 @@ export class SwarmOrchestrator {
         options.thinkingEffort.trim()
           ? options.thinkingEffort.trim()
           : undefined,
+      forkFrom: forkSource || undefined,
+      contextFiles: cleanContextFiles.length > 0 ? cleanContextFiles : undefined,
+      inheritedContext: mergedContext || undefined,
       workspaceMode: mode,
       workspaceDir: prep.workspaceDir,
       branchName: prep.branchName,
@@ -562,6 +637,8 @@ export class SwarmOrchestrator {
         for (const name of activeNames) {
           if (name !== author) mentioned.add(name);
         }
+      } else if (target === "coordinator" && author !== "coordinator") {
+        mentioned.add("coordinator");
       } else if (activeNames.has(target) && target !== author) {
         mentioned.add(target);
       }
@@ -600,6 +677,7 @@ export class SwarmOrchestrator {
 
     if (options.autoWake && mentions.length > 0) {
       for (const targetName of mentions) {
+        if (targetName === "coordinator") continue;
         const target = swarm.workers[targetName];
         if (!target || target.status === "killed") continue;
 
@@ -637,6 +715,7 @@ export class SwarmOrchestrator {
     }
 
     syncNativeSwarmView(swarm);
+    this.notifyIdleWaiters();
     return { message, woken, skippedReason };
   }
 
@@ -739,6 +818,8 @@ export class SwarmOrchestrator {
         // ignore
       }
       this.runningChildren.delete(key);
+    this.workerLastEventAt.delete(key);
+    this.workerStallAlerted.delete(key);
     }
     if (worker.status === "working") {
       worker.status = "waiting";
@@ -882,14 +963,22 @@ export class SwarmOrchestrator {
     swarmId?: string;
     timeoutSec?: number;
     workerName?: string;
-  }): Promise<{ settled: boolean; workingWorkers: string[]; state: SwarmState }> {
+    wakeOnCoordinator?: boolean;
+  }): Promise<{
+    settled: boolean;
+    workingWorkers: string[];
+    wokeByCoordinator?: BoardMessage;
+    state: SwarmState;
+  }> {
     const swarm = options.swarmId
       ? this.getSwarmById(options.swarmId)
       : this.activeSwarm;
     if (!swarm) throw new Error(`未找到蜂群 "${options.swarmId}"`);
 
-    const timeoutMs = Math.max(1, Math.min(600, options.timeoutSec ?? 120)) * 1000;
+    const timeoutMs = Math.max(1, Math.min(3600, options.timeoutSec ?? 120)) * 1000;
     const deadline = Date.now() + timeoutMs;
+    const baselineSeq = swarm.nextSeq - 1;
+    const enableCoordinatorWake = options.wakeOnCoordinator !== false;
 
     const getWorking = (): string[] => {
       return Object.values(swarm.workers)
@@ -902,10 +991,35 @@ export class SwarmOrchestrator {
         .map((w) => w.name);
     };
 
+    const findCoordinatorPing = (): BoardMessage | undefined => {
+      if (!enableCoordinatorWake) return undefined;
+      for (let i = swarm.messages.length - 1; i >= 0; i -= 1) {
+        const m = swarm.messages[i];
+        if (m.seq <= baselineSeq) break;
+        if (m.authorKind === "coordinator") continue;
+        if (
+          m.mentions.includes("coordinator") ||
+          /(?<![a-zA-Z0-9._-])@coordinator(?![a-zA-Z0-9_-])/i.test(m.content)
+        ) {
+          return m;
+        }
+      }
+      return undefined;
+    };
+
     while (true) {
       const working = getWorking();
       if (working.length === 0) {
         return { settled: true, workingWorkers: [], state: swarm };
+      }
+      const ping = findCoordinatorPing();
+      if (ping) {
+        return {
+          settled: false,
+          workingWorkers: working,
+          wokeByCoordinator: ping,
+          state: swarm,
+        };
       }
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
@@ -960,12 +1074,16 @@ export class SwarmOrchestrator {
     mkdirSync(dirname(patchPath), { recursive: true });
     const bridgePath = resolveWorkerBridgePath();
 
-    const personaPrefix = [
+    const personaParts = [
       `你是 Antigravity DSH 蜂群「${swarm.title}」中的专业成员 @${worker.name}（角色：${worker.role}）。`,
       `当前工作目录：${worker.workspaceDir}。`,
-      "团队共享看板通过 MCP 工具 mcp__swarm__* 访问：board_read 读取历史、board_post 发帖（正文写 @成员名 或 @all 可直接唤醒队友）、team_status 查看全员状态、spawn_helper 招募助手。",
+      "团队共享看板通过 MCP 工具 mcp__swarm__* 访问：board_read 读取历史、board_post 发帖（正文写 @成员名 或 @all 可直接唤醒队友，遇到阻塞需要总控决策时写 @coordinator 即可立即叫醒总控）、team_status 查看全员状态、spawn_helper 招募助手。",
       "务必在完成阶段性工作或最终结论后调用 mcp__swarm__board_post，不要只把关键交付写在普通输出里；当所有工作彻底完结且无需他人接力时，最终帖建议以 `[done] ` 开头并避免无关 `@` 队友。",
-    ].join("\n");
+    ];
+    if (worker.inheritedContext) {
+      personaParts.push("", worker.inheritedContext);
+    }
+    const personaPrefix = personaParts.join("\n");
 
     const providerOverrideEntries: Array<Record<string, unknown>> = [];
     const isWorkbuddy =
@@ -1186,11 +1304,15 @@ export class SwarmOrchestrator {
     });
 
     this.runningChildren.set(key, child);
+    this.workerLastEventAt.set(key, Date.now());
+    this.workerStallAlerted.delete(key);
 
     const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
     rl.on("line", (line) => {
       const trimmed = line.trim();
       if (!trimmed) return;
+      this.workerLastEventAt.set(key, Date.now());
+      this.workerStallAlerted.delete(key);
       let ev: Record<string, unknown>;
       try {
         ev = JSON.parse(trimmed) as Record<string, unknown>;
@@ -1284,6 +1406,8 @@ export class SwarmOrchestrator {
     });
 
     this.runningChildren.delete(key);
+    this.workerLastEventAt.delete(key);
+    this.workerStallAlerted.delete(key);
 
     // 如果已经被手动 kill 或中断并清空状态，尊重当前状态
     if (worker.status === "killed") {
@@ -1581,6 +1705,13 @@ export class SwarmOrchestrator {
         const n = typeof args.n === "number" ? args.n : undefined;
 
         const overridePolicy = args.overridePolicy === true;
+        const fork =
+          typeof args.fork === "string" && args.fork.trim()
+            ? args.fork.trim()
+            : undefined;
+        const contextFiles = Array.isArray(args.contextFiles)
+          ? args.contextFiles.filter((f): f is string => typeof f === "string")
+          : undefined;
         const imageOverride: WorkerImageOverride | undefined =
           args.imageOverride === "on" ||
           args.imageOverride === "off" ||
@@ -1603,6 +1734,8 @@ export class SwarmOrchestrator {
               model,
               imageOverride,
               thinkingEffort,
+              fork,
+              contextFiles,
               workspace,
               workspaceRoot,
               overridePolicy,
@@ -1619,6 +1752,8 @@ export class SwarmOrchestrator {
               model,
               imageOverride,
               thinkingEffort,
+              fork,
+              contextFiles,
               workspace,
               workspaceRoot,
               overridePolicy,
@@ -1633,6 +1768,8 @@ export class SwarmOrchestrator {
             model,
             imageOverride,
             thinkingEffort,
+            fork,
+            contextFiles,
             workspace,
             workspaceRoot,
             overridePolicy,
@@ -1657,13 +1794,17 @@ export class SwarmOrchestrator {
       }
       case "wait": {
         const timeoutSec = typeof args.timeoutSec === "number" ? args.timeoutSec : 180;
+        const wakeOnCoordinator = args.wakeOnCoordinator !== false;
         const waitRes = await this.waitForIdle({
           timeoutSec,
           workerName: name,
+          wakeOnCoordinator,
         });
-        const header = waitRes.settled
-          ? "所有目标蜂群成员已回到待命状态。"
-          : `等待超时，仍有成员执行中: ${waitRes.workingWorkers.map((m) => `@${m}`).join(", ")}`;
+        const header = waitRes.wokeByCoordinator
+          ? `收到 @${waitRes.wokeByCoordinator.author} 发给 @coordinator 的消息 (#${waitRes.wokeByCoordinator.seq})，已提前唤醒总控：\n${waitRes.wokeByCoordinator.content}`
+          : waitRes.settled
+            ? "所有目标蜂群成员已回到待命状态。"
+            : `等待超时，仍有成员执行中: ${waitRes.workingWorkers.map((m) => `@${m}`).join(", ")}`;
         summaryText = `${header}\n\n${this.buildCompactStateText(waitRes.state)}`;
         break;
       }
@@ -1800,6 +1941,13 @@ export class SwarmOrchestrator {
             typeof args.thinkingEffort === "string"
               ? args.thinkingEffort
               : undefined,
+          fork:
+            typeof args.fork === "string" && args.fork.trim()
+              ? args.fork.trim()
+              : undefined,
+          contextFiles: Array.isArray(args.contextFiles)
+            ? args.contextFiles.filter((f): f is string => typeof f === "string")
+            : undefined,
           workspace:
             args.workspace === "inherit" ||
             args.workspace === "share" ||

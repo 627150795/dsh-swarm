@@ -63,6 +63,9 @@ export interface WorkerState {
   model: string;
   imageOverride?: WorkerImageOverride;
   thinkingEffort?: string;
+  forkFrom?: string;
+  contextFiles?: string[];
+  inheritedContext?: string;
   workspaceMode: WorkspaceMode;
   workspaceDir: string;
   branchName?: string;
