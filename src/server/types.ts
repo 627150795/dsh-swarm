@@ -10,10 +10,13 @@ export interface DshModelInfo {
   enabled: boolean;
   creditMultiplier?: number;
   contextWindow?: number;
+  contextBudget?: number;
   maxTokens?: number;
   descriptionZh?: string;
   descriptionEn?: string;
   supportsImages?: boolean;
+  imageEnabled?: boolean;
+  defaultThinkingEffort?: string;
   supportsToolCall?: boolean;
 }
 
@@ -24,6 +27,7 @@ export interface DshCatalog {
   defaultModel: string;
   models: DshModelInfo[];
   rawWorkbuddyConfig?: Record<string, unknown>;
+  desktopPluginConfigs?: Record<string, Record<string, unknown>>;
   refreshedAt: number;
 }
 
@@ -49,12 +53,16 @@ export interface WorkspaceFileChange {
   uri: string;
 }
 
+export type WorkerImageOverride = "default" | "on" | "off";
+
 export interface WorkerState {
   name: string;
   role: string;
   brief: string;
   provider: string;
   model: string;
+  imageOverride?: WorkerImageOverride;
+  thinkingEffort?: string;
   workspaceMode: WorkspaceMode;
   workspaceDir: string;
   branchName?: string;

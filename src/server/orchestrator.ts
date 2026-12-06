@@ -38,6 +38,7 @@ import type {
   SwarmState,
   SwarmSummary,
   TraceEntry,
+  WorkerImageOverride,
   WorkerState,
   WorkspaceFileChange,
   WorkspaceMode,
@@ -399,6 +400,8 @@ export class SwarmOrchestrator {
     role?: string;
     model?: string;
     provider?: string;
+    imageOverride?: WorkerImageOverride;
+    thinkingEffort?: string;
     workspace?: WorkspaceMode;
     workspaceRoot?: string;
     author?: string;
@@ -451,6 +454,16 @@ export class SwarmOrchestrator {
       brief: options.brief,
       provider: selection.provider,
       model: selection.model,
+      imageOverride:
+        options.imageOverride === "on" || options.imageOverride === "off"
+          ? options.imageOverride
+          : undefined,
+      thinkingEffort:
+        options.thinkingEffort &&
+        options.thinkingEffort !== "default" &&
+        options.thinkingEffort.trim()
+          ? options.thinkingEffort.trim()
+          : undefined,
       workspaceMode: mode,
       workspaceDir: prep.workspaceDir,
       branchName: prep.branchName,
@@ -654,6 +667,56 @@ export class SwarmOrchestrator {
       author: "system",
       authorKind: "system",
       content: `已将 @${worker.name} 的底层模型从 ${oldModel} 切换为 ${worker.model}（保留原会话上下文）。`,
+      autoWake: false,
+    });
+    saveSwarmState(swarm);
+    return worker;
+  }
+
+  async updateWorkerOptions(
+    workerName: string,
+    options: { imageOverride?: WorkerImageOverride; thinkingEffort?: string },
+    swarmId?: string,
+  ): Promise<WorkerState> {
+    const swarm = swarmId ? this.getSwarmById(swarmId) : this.activeSwarm;
+    if (!swarm) throw new Error(`未找到蜂群 "${swarmId}"`);
+    const worker = swarm.workers[workerName.toLowerCase()];
+    if (!worker || worker.status === "killed") {
+      throw new Error(`成员 @${workerName} 不存在或已被销毁`);
+    }
+    if (worker.status === "working") {
+      throw new Error(`成员 @${worker.name} 正在执行中，请先中断或等待完成后再调整能力开关`);
+    }
+
+    if (options.imageOverride !== undefined) {
+      worker.imageOverride =
+        options.imageOverride === "on" || options.imageOverride === "off"
+          ? options.imageOverride
+          : undefined;
+    }
+    if (options.thinkingEffort !== undefined) {
+      worker.thinkingEffort =
+        options.thinkingEffort &&
+        options.thinkingEffort !== "default" &&
+        options.thinkingEffort.trim()
+          ? options.thinkingEffort.trim()
+          : undefined;
+    }
+    worker.updatedAt = Date.now();
+    const catalog = await this.getCatalog();
+    this.writeWorkerPatchFile(swarm, worker, catalog);
+
+    const imgLabel =
+      worker.imageOverride === "on"
+        ? "开启"
+        : worker.imageOverride === "off"
+          ? "关闭"
+          : "默认";
+    const thinkLabel = worker.thinkingEffort ?? "默认";
+    this.appendMessage(swarm, {
+      author: "system",
+      authorKind: "system",
+      content: `已更新 @${worker.name} 临时能力覆写：识图=${imgLabel} · 推理=${thinkLabel}（仅作用于本次蜂群，不改桌面配置）。`,
       autoWake: false,
     });
     saveSwarmState(swarm);
@@ -904,16 +967,25 @@ export class SwarmOrchestrator {
       "务必在完成阶段性工作或最终结论后调用 mcp__swarm__board_post，不要只把关键交付写在普通输出里；当所有工作彻底完结且无需他人接力时，最终帖建议以 `[done] ` 开头并避免无关 `@` 队友。",
     ].join("\n");
 
-    const workbuddyOverrideEntries: Array<Record<string, unknown>> = [];
-    if (
-      (worker.provider === "workbuddy" || worker.provider === "workbuddy-global") &&
-      catalog?.rawWorkbuddyConfig
-    ) {
+    const providerOverrideEntries: Array<Record<string, unknown>> = [];
+    const isWorkbuddy =
+      worker.provider === "workbuddy" || worker.provider === "workbuddy-global";
+
+    if (isWorkbuddy && catalog?.rawWorkbuddyConfig) {
       const wbConfig = structuredClone(catalog.rawWorkbuddyConfig);
       const targetRegionKey =
         worker.provider === "workbuddy-global" ? "global" : "cn";
       const regions = wbConfig.regions as
-        | Record<string, { enabled?: boolean; enabledModelIds?: string[] }>
+        | Record<
+            string,
+            {
+              enabled?: boolean;
+              enabledModelIds?: string[];
+              imageModelIds?: string[];
+              imageSelectionExplicit?: boolean;
+              defaultThinkingEfforts?: Record<string, string>;
+            }
+          >
         | undefined;
       if (regions && typeof regions === "object") {
         const region = regions[targetRegionKey];
@@ -926,16 +998,57 @@ export class SwarmOrchestrator {
             list.push(worker.model);
           }
           region.enabledModelIds = list;
+
+          // 蜂群级临时识图覆写（仅写入该 Worker 的独立 patch，绝不修改桌面端）
+          if (worker.imageOverride === "on" || worker.imageOverride === "off") {
+            region.imageSelectionExplicit = true;
+            const imgList = Array.isArray(region.imageModelIds)
+              ? region.imageModelIds.filter((id) => id !== worker.model)
+              : [];
+            if (worker.imageOverride === "on") {
+              imgList.push(worker.model);
+            }
+            region.imageModelIds = imgList;
+          }
+
+          // 蜂群级临时默认推理强度覆写
+          if (worker.thinkingEffort && worker.thinkingEffort !== "default") {
+            const efforts =
+              region.defaultThinkingEfforts &&
+              typeof region.defaultThinkingEfforts === "object"
+                ? { ...region.defaultThinkingEfforts }
+                : {};
+            efforts[worker.model] = worker.thinkingEffort;
+            region.defaultThinkingEfforts = efforts;
+          }
         }
       }
-      workbuddyOverrideEntries.push({
+      providerOverrideEntries.push({
         id: "dsh-connect-workbuddy",
         config: wbConfig,
       });
     }
 
+    // 继承桌面端同名第三方反代/自定义 provider 插件配置
+    if (catalog?.desktopPluginConfigs) {
+      for (const [pluginId, cfg] of Object.entries(catalog.desktopPluginConfigs)) {
+        providerOverrideEntries.push({
+          id: pluginId,
+          config: structuredClone(cfg),
+        });
+      }
+    }
+
+    // 非 WorkBuddy 场景（如官方 API 或第三方反代）自动开启 credentials 插件读取本地保存的 API Key
+    if (!isWorkbuddy) {
+      providerOverrideEntries.push({
+        id: "credentials",
+        disabled: false,
+      });
+    }
+
     const patchDoc: Array<Record<string, unknown>> = [
-      ...workbuddyOverrideEntries,
+      ...providerOverrideEntries,
       {
         id: "agent-default-model",
         config: {
@@ -1278,6 +1391,8 @@ export class SwarmOrchestrator {
         brief: w.brief,
         provider: w.provider,
         model: w.model,
+        imageOverride: w.imageOverride ?? "default",
+        thinkingEffort: w.thinkingEffort ?? "default",
         workspaceMode: w.workspaceMode,
         workspaceDir: w.workspaceDir,
         branchName: w.branchName,
@@ -1382,14 +1497,30 @@ export class SwarmOrchestrator {
       }
       case "models": {
         const catalog = await this.getCatalog(true);
+        const fmtCtx = (n?: number) => {
+          if (!n || n <= 0) return "";
+          return n >= 1000000
+            ? `${(n / 1000000).toFixed(n % 1000000 === 0 ? 0 : 1)}M`
+            : `${Math.round(n / 1000)}K`;
+        };
         const lines = [
           `默认模型: ${catalog.defaultProvider} / ${catalog.defaultModel}`,
           "",
           "可用模型列表:",
-          ...catalog.models.map(
-            (m) =>
-              `- ${m.id} (${m.name})${m.enabled ? " [已启用]" : ""}${m.creditMultiplier !== undefined ? ` 倍率:${m.creditMultiplier}x` : ""}${m.descriptionZh ? ` — ${m.descriptionZh}` : ""}`,
-          ),
+          ...catalog.models.map((m) => {
+            const tags: string[] = [];
+            if (m.enabled) tags.push("已启用");
+            if (m.imageEnabled) tags.push("识图");
+            else if (m.supportsImages) tags.push("支持识图-未开");
+            const ctxStr = fmtCtx(m.contextBudget ?? m.contextWindow);
+            if (ctxStr) tags.push(ctxStr);
+            if (m.defaultThinkingEffort) tags.push(`推理:${m.defaultThinkingEffort}`);
+            if (m.provider !== "workbuddy") tags.push(m.provider);
+            const tagText = tags.length > 0 ? ` [${tags.join(" · ")}]` : "";
+            const priceText =
+              m.creditMultiplier !== undefined ? ` 倍率:${m.creditMultiplier}x` : "";
+            return `- ${m.id} (${m.name})${tagText}${priceText}${m.descriptionZh ? ` — ${m.descriptionZh}` : ""}`;
+          }),
         ];
         summaryText = lines.join("\n");
         break;
@@ -1450,6 +1581,16 @@ export class SwarmOrchestrator {
         const n = typeof args.n === "number" ? args.n : undefined;
 
         const overridePolicy = args.overridePolicy === true;
+        const imageOverride: WorkerImageOverride | undefined =
+          args.imageOverride === "on" ||
+          args.imageOverride === "off" ||
+          args.imageOverride === "default"
+            ? args.imageOverride
+            : undefined;
+        const thinkingEffort =
+          typeof args.thinkingEffort === "string" && args.thinkingEffort.trim()
+            ? args.thinkingEffort.trim()
+            : undefined;
 
         if (tasks && tasks.length > 0) {
           for (let i = 0; i < tasks.length; i += 1) {
@@ -1460,6 +1601,8 @@ export class SwarmOrchestrator {
               role: role ? `${role}-${i + 1}` : sliceName,
               brief: sliceBrief,
               model,
+              imageOverride,
+              thinkingEffort,
               workspace,
               workspaceRoot,
               overridePolicy,
@@ -1474,6 +1617,8 @@ export class SwarmOrchestrator {
               role: role ? `${role}-${i}` : sliceName,
               brief,
               model,
+              imageOverride,
+              thinkingEffort,
               workspace,
               workspaceRoot,
               overridePolicy,
@@ -1486,6 +1631,8 @@ export class SwarmOrchestrator {
             role,
             brief,
             model,
+            imageOverride,
+            thinkingEffort,
             workspace,
             workspaceRoot,
             overridePolicy,
@@ -1643,6 +1790,16 @@ export class SwarmOrchestrator {
           brief: typeof args.brief === "string" ? args.brief : "",
           role: typeof args.role === "string" ? args.role : undefined,
           model: typeof args.model === "string" ? args.model : undefined,
+          imageOverride:
+            args.imageOverride === "on" ||
+            args.imageOverride === "off" ||
+            args.imageOverride === "default"
+              ? args.imageOverride
+              : undefined,
+          thinkingEffort:
+            typeof args.thinkingEffort === "string"
+              ? args.thinkingEffort
+              : undefined,
           workspace:
             args.workspace === "inherit" ||
             args.workspace === "share" ||
@@ -1674,6 +1831,26 @@ export class SwarmOrchestrator {
           case "switch_model":
             if (workerName && model) {
               await this.switchWorkerModel(workerName, model, swarmId);
+            }
+            break;
+          case "update_options":
+            if (workerName) {
+              await this.updateWorkerOptions(
+                workerName,
+                {
+                  imageOverride:
+                    args.imageOverride === "on" ||
+                    args.imageOverride === "off" ||
+                    args.imageOverride === "default"
+                      ? args.imageOverride
+                      : undefined,
+                  thinkingEffort:
+                    typeof args.thinkingEffort === "string"
+                      ? args.thinkingEffort
+                      : undefined,
+                },
+                swarmId,
+              );
             }
             break;
           case "merge":

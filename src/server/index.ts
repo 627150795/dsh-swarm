@@ -100,7 +100,15 @@ const DSH_SWARM_INPUT_SHAPE = {
   model: z
     .string()
     .optional()
-    .describe("指定 dsh 模型 ID（如 deepseek-v4-pro、glm-5.4、kimi-k3.1-pro 等，传 auto 表示遵循模型策略）"),
+    .describe("指定 dsh 模型 ID（支持 provider/model 如 deepseek/deepseek-reasoner，传 auto 表示遵循模型策略）"),
+  imageOverride: z
+    .enum(["default", "on", "off"])
+    .optional()
+    .describe("蜂群级临时识图开关覆写（default 跟随配置，on/off 仅对本次 Worker 生效）"),
+  thinkingEffort: z
+    .enum(["default", "off", "low", "medium", "high", "max"])
+    .optional()
+    .describe("蜂群级临时推理强度覆写（default 跟随模型默认）"),
   overridePolicy: z
     .boolean()
     .optional()
@@ -360,6 +368,8 @@ async function main(): Promise<void> {
         brief: z.string().min(1),
         role: z.string().optional(),
         model: z.string().optional(),
+        imageOverride: z.enum(["default", "on", "off"]).optional(),
+        thinkingEffort: z.enum(["default", "off", "low", "medium", "high", "max"]).optional(),
         workspace: z.enum(["inherit", "share", "branch"]).optional(),
         workspaceRoot: z.string().optional(),
       },
@@ -390,6 +400,7 @@ async function main(): Promise<void> {
           "interrupt",
           "kill",
           "switch_model",
+          "update_options",
           "merge",
           "wake",
           "switch_swarm",
@@ -400,6 +411,8 @@ async function main(): Promise<void> {
         ]),
         workerName: z.string().optional(),
         model: z.string().optional(),
+        imageOverride: z.enum(["default", "on", "off"]).optional(),
+        thinkingEffort: z.enum(["default", "off", "low", "medium", "high", "max"]).optional(),
         value: z.union([z.string(), z.number()]).optional(),
       },
       _meta: {

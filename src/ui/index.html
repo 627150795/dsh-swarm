@@ -73,11 +73,34 @@
                   <select class="select" id="add-model"></select>
                 </div>
                 <div>
+                  <label style="font-size: 11px; opacity: 0.8">手填 provider/model (可选)</label>
+                  <input class="input" id="add-custom-model" placeholder="覆盖下拉，如 deepseek/deepseek-reasoner" />
+                </div>
+                <div>
                   <label style="font-size: 11px; opacity: 0.8">工作区隔离</label>
                   <select class="select" id="add-workspace">
                     <option value="inherit">inherit（共享主目录）</option>
                     <option value="share">share（复制未提交改动到 Worktree）</option>
                     <option value="branch">branch（从 HEAD 新建隔离分支）</option>
+                  </select>
+                </div>
+                <div>
+                  <label style="font-size: 11px; opacity: 0.8">识图开关 (仅本次)</label>
+                  <select class="select" id="add-image-override">
+                    <option value="default">跟随模型配置</option>
+                    <option value="on">强制开启识图</option>
+                    <option value="off">强制关闭识图</option>
+                  </select>
+                </div>
+                <div>
+                  <label style="font-size: 11px; opacity: 0.8">推理强度 (仅本次)</label>
+                  <select class="select" id="add-thinking-effort">
+                    <option value="default">跟随模型默认</option>
+                    <option value="off">off (关闭思考)</option>
+                    <option value="low">low</option>
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                    <option value="max">max</option>
                   </select>
                 </div>
               </div>
@@ -159,6 +182,19 @@
 
         <div class="drawer-controls">
           <select class="select drawer-model-select" id="drawer-model-select" title="在线切换该成员底层 dsh 模型"></select>
+          <select class="select drawer-opt-select" id="drawer-image-select" title="蜂群级临时识图开关（不改桌面配置）">
+            <option value="default">识图: 默认</option>
+            <option value="on">识图: 开</option>
+            <option value="off">识图: 关</option>
+          </select>
+          <select class="select drawer-opt-select" id="drawer-thinking-select" title="蜂群级临时推理强度（不改桌面配置）">
+            <option value="default">推理: 默认</option>
+            <option value="off">推理: off</option>
+            <option value="low">推理: low</option>
+            <option value="medium">推理: medium</option>
+            <option value="high">推理: high</option>
+            <option value="max">推理: max</option>
+          </select>
           <div class="drawer-actions" id="drawer-actions"></div>
         </div>
 

@@ -135,10 +135,15 @@ export async function loadDshCatalog(forceRefresh = false): Promise<DshCatalog> 
   let defaultProvider = "workbuddy";
   let defaultModel = "deepseek-v4.1-flash";
   let rawWorkbuddyConfig: Record<string, unknown> | undefined;
+  const desktopPluginConfigs: Record<string, Record<string, unknown>> = {};
+  const headlessPluginIds = new Set<string>();
   const models: DshModelInfo[] = [];
   const seenIds = new Set<string>();
 
   for (const entry of entries) {
+    if (entry.id) {
+      headlessPluginIds.add(entry.id);
+    }
     if (entry.id === "agent-default-model" && entry.config) {
       if (typeof entry.config.provider === "string") {
         defaultProvider = entry.config.provider;
@@ -153,16 +158,31 @@ export async function loadDshCatalog(forceRefresh = false): Promise<DshCatalog> 
     }
   }
 
-  // 优先读取 desktop profile 的 dsh-connect-workbuddy 配置（包含最新登录账号、账号池与双区模型目录）
+  // 优先读取 desktop profile 的 provider 插件配置（WorkBuddy 与其他同名反代/自定义 provider）
   const desktopPatchPath = join(dshHome, "profiles", "desktop", "cordis.patch.yml");
+  const isProviderPlugin = (id: string, cfg: Record<string, unknown>): boolean => {
+    if (id === "llm-pi-ai" || id.startsWith("dsh-connect-")) return true;
+    return (
+      "providers" in cfg ||
+      "baseUrl" in cfg ||
+      "apiKey" in cfg ||
+      Array.isArray(cfg.models)
+    );
+  };
+
   if (existsSync(desktopPatchPath)) {
     try {
       const desktopEntries = parseDshDumpYaml(readFileSync(desktopPatchPath, "utf8"));
-      const desktopWb = desktopEntries.find(
-        (e) => e.id === "dsh-connect-workbuddy" && e.config,
-      );
-      if (desktopWb?.config) {
-        rawWorkbuddyConfig = structuredClone(desktopWb.config);
+      for (const entry of desktopEntries) {
+        if (!entry.id || !entry.config) continue;
+        if (entry.id === "dsh-connect-workbuddy") {
+          rawWorkbuddyConfig = structuredClone(entry.config);
+        } else if (
+          headlessPluginIds.has(entry.id) &&
+          isProviderPlugin(entry.id, entry.config)
+        ) {
+          desktopPluginConfigs[entry.id] = structuredClone(entry.config);
+        }
       }
     } catch {
       // 解析失败时回退 headless 自带配置
@@ -177,6 +197,10 @@ export async function loadDshCatalog(forceRefresh = false): Promise<DshCatalog> 
             enabled?: boolean;
             lastCatalog?: Array<Record<string, unknown>>;
             enabledModelIds?: string[];
+            imageModelIds?: string[];
+            imageSelectionExplicit?: boolean;
+            contextBudgets?: Record<string, number>;
+            defaultThinkingEfforts?: Record<string, string>;
           }
         >
       | undefined;
@@ -187,6 +211,11 @@ export async function loadDshCatalog(forceRefresh = false): Promise<DshCatalog> 
         const providerName =
           regionKey === "global" ? "workbuddy-global" : "workbuddy";
         const enabledSet = new Set(region.enabledModelIds ?? []);
+        const imageSet = new Set(region.imageModelIds ?? []);
+        const imageExplicit = region.imageSelectionExplicit === true;
+        const budgets = region.contextBudgets ?? {};
+        const efforts = region.defaultThinkingEfforts ?? {};
+
         for (const rawModel of region.lastCatalog ?? []) {
           const rawId = typeof rawModel.id === "string" ? rawModel.id : "";
           if (!rawId) continue;
@@ -198,6 +227,29 @@ export async function loadDshCatalog(forceRefresh = false): Promise<DshCatalog> 
           seenIds.add(uniqueId);
           const baseName =
             typeof rawModel.name === "string" ? rawModel.name : rawId;
+          const supportsImages =
+            typeof rawModel.supportsImages === "boolean"
+              ? rawModel.supportsImages
+              : undefined;
+          const imageEnabled = imageExplicit
+            ? imageSet.has(rawId)
+            : imageSet.has(rawId) || supportsImages === true;
+          const reasoning = rawModel.reasoning as
+            | { defaultEffort?: unknown }
+            | undefined;
+          const defaultThinkingEffort =
+            typeof efforts[rawId] === "string" && efforts[rawId].trim()
+              ? efforts[rawId].trim()
+              : typeof reasoning?.defaultEffort === "string"
+                ? reasoning.defaultEffort
+                : undefined;
+          const contextWindow =
+            typeof rawModel.contextWindow === "number"
+              ? rawModel.contextWindow
+              : undefined;
+          const contextBudget =
+            typeof budgets[rawId] === "number" ? budgets[rawId] : contextWindow;
+
           models.push({
             id: uniqueId,
             modelId: rawId,
@@ -208,10 +260,8 @@ export async function loadDshCatalog(forceRefresh = false): Promise<DshCatalog> 
               typeof rawModel.creditMultiplier === "number"
                 ? rawModel.creditMultiplier
                 : undefined,
-            contextWindow:
-              typeof rawModel.contextWindow === "number"
-                ? rawModel.contextWindow
-                : undefined,
+            contextWindow,
+            contextBudget,
             maxTokens:
               typeof rawModel.maxTokens === "number" ? rawModel.maxTokens : undefined,
             descriptionZh:
@@ -222,10 +272,9 @@ export async function loadDshCatalog(forceRefresh = false): Promise<DshCatalog> 
               typeof rawModel.descriptionEn === "string"
                 ? rawModel.descriptionEn
                 : undefined,
-            supportsImages:
-              typeof rawModel.supportsImages === "boolean"
-                ? rawModel.supportsImages
-                : undefined,
+            supportsImages,
+            imageEnabled,
+            defaultThinkingEffort,
             supportsToolCall:
               typeof rawModel.supportsToolCall === "boolean"
                 ? rawModel.supportsToolCall
@@ -236,17 +285,101 @@ export async function loadDshCatalog(forceRefresh = false): Promise<DshCatalog> 
     }
   }
 
+  // 通用扫描：收集 headless/desktop 中其他第三方反代插件或 llm-pi-ai 自定义模型
+  const collectGenericModels = (pluginId: string, cfg: Record<string, unknown>) => {
+    const pushRaw = (providerName: string, item: unknown) => {
+      if (typeof item === "string" && item.trim()) {
+        const rawId = item.trim();
+        const uniqueId = seenIds.has(rawId) ? `${providerName}/${rawId}` : rawId;
+        if (seenIds.has(uniqueId)) return;
+        seenIds.add(uniqueId);
+        models.push({
+          id: uniqueId,
+          modelId: rawId,
+          name: `${rawId} [${providerName}]`,
+          provider: providerName,
+          enabled: true,
+        });
+        return;
+      }
+      if (!item || typeof item !== "object") return;
+      const rec = item as Record<string, unknown>;
+      const rawId = typeof rec.id === "string" ? rec.id.trim() : "";
+      if (!rawId) return;
+      const prov =
+        typeof rec.provider === "string" && rec.provider.trim()
+          ? rec.provider.trim()
+          : providerName;
+      const uniqueId = seenIds.has(rawId) ? `${prov}/${rawId}` : rawId;
+      if (seenIds.has(uniqueId)) return;
+      seenIds.add(uniqueId);
+      const supportsImages =
+        typeof rec.supportsImages === "boolean"
+          ? rec.supportsImages
+          : Array.isArray(rec.input)
+            ? rec.input.includes("image")
+            : undefined;
+      models.push({
+        id: uniqueId,
+        modelId: rawId,
+        name:
+          typeof rec.name === "string" && rec.name.trim()
+            ? rec.name.trim()
+            : `${rawId} [${prov}]`,
+        provider: prov,
+        enabled: true,
+        contextWindow:
+          typeof rec.contextWindow === "number" ? rec.contextWindow : undefined,
+        contextBudget:
+          typeof rec.contextWindow === "number" ? rec.contextWindow : undefined,
+        supportsImages,
+        imageEnabled: supportsImages,
+      });
+    };
+
+    const baseProvider =
+      typeof cfg.provider === "string" && cfg.provider.trim()
+        ? cfg.provider.trim()
+        : pluginId.replace(/^dsh-connect-/, "");
+    if (Array.isArray(cfg.models)) {
+      for (const item of cfg.models) pushRaw(baseProvider, item);
+    }
+    if (cfg.providers && typeof cfg.providers === "object") {
+      for (const [provKey, provVal] of Object.entries(
+        cfg.providers as Record<string, unknown>,
+      )) {
+        if (provVal && typeof provVal === "object") {
+          const provRec = provVal as Record<string, unknown>;
+          if (Array.isArray(provRec.models)) {
+            for (const item of provRec.models) pushRaw(provKey, item);
+          }
+        }
+      }
+    }
+  };
+
+  for (const entry of entries) {
+    if (!entry.id || !entry.config || entry.id === "dsh-connect-workbuddy") continue;
+    if (isProviderPlugin(entry.id, entry.config)) {
+      collectGenericModels(entry.id, entry.config);
+    }
+  }
+  for (const [pluginId, cfg] of Object.entries(desktopPluginConfigs)) {
+    collectGenericModels(pluginId, cfg);
+  }
+
   // 如果默认模型未在 catalog 中出现，补一条兜底项
   if (!seenIds.has(defaultModel)) {
     models.unshift({
       id: defaultModel,
+      modelId: defaultModel,
       name: defaultModel,
       provider: defaultProvider,
       enabled: true,
     });
   }
 
-  // 将已启用的常用模型排在前面，并按 creditMultiplier / 名称排序
+  // 将已启用的常用模型排在前面，并按名称排序
   models.sort((a, b) => {
     if (a.id === defaultModel) return -1;
     if (b.id === defaultModel) return 1;
@@ -261,6 +394,8 @@ export async function loadDshCatalog(forceRefresh = false): Promise<DshCatalog> 
     defaultModel,
     models,
     rawWorkbuddyConfig,
+    desktopPluginConfigs:
+      Object.keys(desktopPluginConfigs).length > 0 ? desktopPluginConfigs : undefined,
     refreshedAt: Date.now(),
   };
 
@@ -278,10 +413,12 @@ export function resolveModelSelection(
       model: catalog.defaultModel,
     };
   }
-  const needle = requestedModel.trim().toLowerCase();
+  const trimmed = requestedModel.trim();
+  const needle = trimmed.toLowerCase();
   const matched = catalog.models.find(
     (m) =>
       m.id.toLowerCase() === needle ||
+      `${m.provider}/${m.modelId ?? m.id}`.toLowerCase() === needle ||
       (m.modelId && m.modelId.toLowerCase() === needle) ||
       m.name.toLowerCase() === needle,
   );
@@ -294,11 +431,19 @@ export function resolveModelSelection(
   if (needle.startsWith("workbuddy-global:")) {
     return {
       provider: requestedProvider ?? "workbuddy-global",
-      model: requestedModel.trim().slice("workbuddy-global:".length),
+      model: trimmed.slice("workbuddy-global:".length),
+    };
+  }
+  // 通用支持 `provider/model` 格式（例如 openai/gpt-5、deepseek/deepseek-reasoner）
+  const slashIdx = trimmed.indexOf("/");
+  if (!requestedProvider && slashIdx > 0 && slashIdx < trimmed.length - 1) {
+    return {
+      provider: trimmed.slice(0, slashIdx),
+      model: trimmed.slice(slashIdx + 1),
     };
   }
   return {
     provider: requestedProvider ?? catalog.defaultProvider,
-    model: requestedModel.trim(),
+    model: trimmed,
   };
 }

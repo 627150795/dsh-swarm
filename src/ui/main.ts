@@ -12,6 +12,11 @@ interface ModelInfo {
   provider: string;
   enabled: boolean;
   creditMultiplier?: number;
+  contextWindow?: number;
+  contextBudget?: number;
+  supportsImages?: boolean;
+  imageEnabled?: boolean;
+  defaultThinkingEffort?: string;
 }
 
 interface WorkspaceChange {
@@ -34,6 +39,8 @@ interface WorkerView {
   brief: string;
   provider: string;
   model: string;
+  imageOverride?: "default" | "on" | "off";
+  thinkingEffort?: string;
   workspaceMode: string;
   workspaceDir: string;
   branchName?: string;
@@ -178,6 +185,24 @@ async function callAppTool(
   return null;
 }
 
+function formatModelOptionLabel(m: ModelInfo, includeRawId = true): string {
+  const rawId = m.modelId ?? m.id;
+  const base = includeRawId ? `${m.name} (${rawId})` : m.name;
+  const tags: string[] = [];
+  if (m.imageEnabled) tags.push("识图");
+  else if (m.supportsImages) tags.push("可识图");
+  const ctx = m.contextBudget ?? m.contextWindow;
+  if (ctx && ctx > 0) {
+    tags.push(
+      ctx >= 1000000
+        ? `${(ctx / 1000000).toFixed(ctx % 1000000 === 0 ? 0 : 1)}M`
+        : `${Math.round(ctx / 1000)}K`,
+    );
+  }
+  if (m.defaultThinkingEffort) tags.push(m.defaultThinkingEffort);
+  return `${base}${m.enabled ? " ★" : ""}${tags.length > 0 ? ` · ${tags.join("/")}` : ""}`;
+}
+
 async function openFileUri(uri: string): Promise<void> {
   try {
     const rawApp = app as unknown as {
@@ -282,7 +307,7 @@ function renderAll(data: UiPayload): void {
       data.catalog.models
         .map(
           (m) =>
-            `<option value="${escapeHtml(m.id)}">${escapeHtml(m.name)} (${escapeHtml(m.id)})${m.enabled ? " ★" : ""}</option>`,
+            `<option value="${escapeHtml(m.id)}">${escapeHtml(formatModelOptionLabel(m))}</option>`,
         )
         .join("");
   }
@@ -371,7 +396,7 @@ function renderAll(data: UiPayload): void {
             .map((m) => {
               const rawId = m.modelId ?? m.id;
               const isSelected = rawId === w.model && m.provider === w.provider;
-              return `<option value="${escapeHtml(m.id)}" ${isSelected ? "selected" : ""}>${escapeHtml(m.name)} (${escapeHtml(rawId)})</option>`;
+              return `<option value="${escapeHtml(m.id)}" ${isSelected ? "selected" : ""}>${escapeHtml(formatModelOptionLabel(m))}</option>`;
             })
             .join("");
 
@@ -513,19 +538,40 @@ function renderWorkerDrawer(data: UiPayload): void {
   activityBar.textContent = activityText;
   activityBar.title = activityText;
 
-  // 模型下拉与快捷控制按钮（聚焦下拉时跳过更新，避免展开菜单被打断）
+  // 模型下拉、能力覆写与快捷控制按钮（聚焦下拉时跳过更新，避免展开菜单被打断）
   const modelSel = el<HTMLSelectElement>("drawer-model-select");
-  const controlsSig = `${w.name}:${w.provider}:${w.model}:${w.status}:${w.workspaceMode}:${data.catalog.models.length}`;
-  if (controlsSig !== lastDrawerControlsSig && document.activeElement !== modelSel) {
+  const imgSel = el<HTMLSelectElement>("drawer-image-select");
+  const thinkSel = el<HTMLSelectElement>("drawer-thinking-select");
+  const isEditingControl =
+    document.activeElement === modelSel ||
+    document.activeElement === imgSel ||
+    document.activeElement === thinkSel;
+  const imgOverrideVal = w.imageOverride ?? "default";
+  const thinkVal = w.thinkingEffort ?? "default";
+  const controlsSig = `${w.name}:${w.provider}:${w.model}:${imgOverrideVal}:${thinkVal}:${w.status}:${w.workspaceMode}:${data.catalog.models.length}`;
+  if (controlsSig !== lastDrawerControlsSig && !isEditingControl) {
     lastDrawerControlsSig = controlsSig;
     modelSel.disabled = w.status === "working";
-    modelSel.innerHTML = data.catalog.models
-      .map((m) => {
-        const rawId = m.modelId ?? m.id;
-        const isSelected = rawId === w.model && m.provider === w.provider;
-        return `<option value="${escapeHtml(m.id)}" ${isSelected ? "selected" : ""}>${escapeHtml(m.name)} (${escapeHtml(rawId)})</option>`;
-      })
-      .join("");
+    const matchedInCatalog = data.catalog.models.some(
+      (m) => (m.modelId ?? m.id) === w.model && m.provider === w.provider,
+    );
+    const customOptionHtml = matchedInCatalog
+      ? ""
+      : `<option value="${escapeHtml(`${w.provider}/${w.model}`)}" selected>${escapeHtml(w.provider)}/${escapeHtml(w.model)}</option>`;
+    modelSel.innerHTML =
+      customOptionHtml +
+      data.catalog.models
+        .map((m) => {
+          const rawId = m.modelId ?? m.id;
+          const isSelected = rawId === w.model && m.provider === w.provider;
+          return `<option value="${escapeHtml(m.id)}" ${isSelected ? "selected" : ""}>${escapeHtml(formatModelOptionLabel(m))}</option>`;
+        })
+        .join("");
+
+    imgSel.disabled = w.status === "working";
+    imgSel.value = imgOverrideVal;
+    thinkSel.disabled = w.status === "working";
+    thinkSel.value = thinkVal;
 
     el<HTMLDivElement>("drawer-actions").innerHTML = [
       w.status === "working"
@@ -893,15 +939,21 @@ function setupEventListeners(): void {
   el<HTMLFormElement>("add-worker-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const name = el<HTMLInputElement>("add-name").value.trim().toLowerCase();
+    const customModel = el<HTMLInputElement>("add-custom-model").value.trim();
     const rawModel = el<HTMLSelectElement>("add-model").value;
+    const finalModel = customModel || (rawModel === "auto" ? undefined : rawModel);
     const workspace = el<HTMLSelectElement>("add-workspace").value;
+    const imageOverride = el<HTMLSelectElement>("add-image-override").value;
+    const thinkingEffort = el<HTMLSelectElement>("add-thinking-effort").value;
     const brief = el<HTMLTextAreaElement>("add-brief").value.trim();
     if (!name || !brief) return;
 
     try {
       const payload = await callAppTool("app_add_worker", {
         name,
-        model: rawModel === "auto" ? undefined : rawModel,
+        model: finalModel,
+        imageOverride: imageOverride === "default" ? undefined : imageOverride,
+        thinkingEffort: thinkingEffort === "default" ? undefined : thinkingEffort,
         workspace,
         brief,
       });
@@ -1002,6 +1054,37 @@ function setupEventListeners(): void {
       void refreshState();
     }
   });
+
+  const updateDrawerCapabilityOptions = async () => {
+    if (!activeDrawerWorker) return;
+    const workerName = activeDrawerWorker;
+    const imageOverride = el<HTMLSelectElement>("drawer-image-select").value;
+    const thinkingEffort = el<HTMLSelectElement>("drawer-thinking-select").value;
+    try {
+      const payload = await callAppTool("app_worker_action", {
+        action: "update_options",
+        workerName,
+        imageOverride,
+        thinkingEffort,
+      });
+      lastDrawerControlsSig = "";
+      if (payload) renderAll(payload);
+      showToast(`已更新 @${workerName} 临时能力覆写`);
+    } catch (err) {
+      showToast(`更新失败: ${err instanceof Error ? err.message : String(err)}`);
+      lastDrawerControlsSig = "";
+      void refreshState();
+    }
+  };
+
+  el<HTMLSelectElement>("drawer-image-select").addEventListener(
+    "change",
+    () => void updateDrawerCapabilityOptions(),
+  );
+  el<HTMLSelectElement>("drawer-thinking-select").addEventListener(
+    "change",
+    () => void updateDrawerCapabilityOptions(),
+  );
 
   el<HTMLDivElement>("drawer-actions").addEventListener("click", async (e) => {
     const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-drawer-action]");
