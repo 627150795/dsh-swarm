@@ -262,7 +262,7 @@ async function main(): Promise<void> {
       title: "DSH 蜂群",
       description: [
         "调度本机 DeepSeek Harness (dsh) 多模型蜂群在后台去中心化协作（Worker 间 @mention 互评不消耗 Gemini Token）。",
-        "每次新建/启动蜂群（action=\"new\"）时，务必传入 conversationId 激活官方原装 Swarm 面板，并紧接着调用一次 dsh_swarm_panel({}) 自动在右侧边栏同步打开「DSH 蜂群」交互面板；支持 action: status、board、models、new、title、plan、add、post、wait、model、interrupt、merge、finish、policy、kill。",
+        "新建蜂群（action=\"new\"）请优先直接调用 dsh_swarm_panel({ action: \"new\", conversationId, ... }) 一步完成建群并自动在右侧弹出「DSH 蜂群」面板；后续 add、post、wait、model、interrupt、merge、finish、policy、kill 等操作调用本工具即可。",
       ].join("\n"),
       inputSchema: DSH_SWARM_INPUT_SHAPE,
     },
@@ -281,7 +281,7 @@ async function main(): Promise<void> {
     "dsh_swarm_panel",
     {
       title: "DSH 蜂群交互面板",
-      description: "自动在右侧边栏打开或刷新「DSH 蜂群」交互面板，与官方原装 Swarm 面板并排使用（支持查看单只成员完整实时 Trace、0 Gemini Token 定向 @ 唤醒修改与在线切换模型）。",
+      description: "在右侧边栏自动打开/刷新「DSH 蜂群」交互面板，推荐直接用本工具执行 action=\"new\"（传入 conversationId、title、workspaceRoot、plan）实现建群一步自动弹窗并与官方 Swarm 面板并排协作；支持查看完整 Trace、0 Gemini Token 定向 @ 修改、在线换模型及能力覆写。",
       inputSchema: DSH_SWARM_INPUT_SHAPE,
       _meta: {
         ui: {

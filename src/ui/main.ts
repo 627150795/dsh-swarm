@@ -185,6 +185,34 @@ async function callAppTool(
   return null;
 }
 
+function resolveWorkerEffectiveCaps(
+  w: WorkerView,
+  models: ModelInfo[],
+): {
+  defaultImgText: string;
+  effectiveImgOn: boolean;
+  defaultThink: string;
+  effectiveThink: string;
+} {
+  const matched = models.find(
+    (m) => (m.modelId ?? m.id) === w.model && m.provider === w.provider,
+  );
+  const defaultImgOn = Boolean(matched?.imageEnabled);
+  const defaultImgText = defaultImgOn ? "开" : "关";
+  const effectiveImgOn =
+    w.imageOverride === "on"
+      ? true
+      : w.imageOverride === "off"
+        ? false
+        : defaultImgOn;
+  const defaultThink = matched?.defaultThinkingEffort || "模型默认";
+  const effectiveThink =
+    w.thinkingEffort && w.thinkingEffort !== "default"
+      ? w.thinkingEffort
+      : defaultThink;
+  return { defaultImgText, effectiveImgOn, defaultThink, effectiveThink };
+}
+
 function formatModelOptionLabel(m: ModelInfo, includeRawId = true): string {
   const rawId = m.modelId ?? m.id;
   const base = includeRawId ? `${m.name} (${rawId})` : m.name;
@@ -373,7 +401,10 @@ function renderAll(data: UiPayload): void {
   const rosterSig = JSON.stringify(
     data.workers.map((w) => [
       w.name,
+      w.provider,
       w.model,
+      w.imageOverride ?? "default",
+      w.thinkingEffort ?? "default",
       w.status,
       w.currentActivity,
       w.usage.totalTokens,
@@ -392,6 +423,7 @@ function renderAll(data: UiPayload): void {
     } else {
       rosterList.innerHTML = data.workers
         .map((w) => {
+          const caps = resolveWorkerEffectiveCaps(w, data.catalog.models);
           const modelOptions = data.catalog.models
             .map((m) => {
               const rawId = m.modelId ?? m.id;
@@ -421,6 +453,8 @@ function renderAll(data: UiPayload): void {
                   <span>@${escapeHtml(w.name)}</span>
                   <span class="pill">${statusText(w.status)}</span>
                   <span class="pill">${escapeHtml(w.workspaceMode)}${w.branchName ? ` · ${escapeHtml(w.branchName)}` : ""}</span>
+                  <span class="pill">推理: ${escapeHtml(caps.effectiveThink)}</span>
+                  <span class="pill">识图: ${caps.effectiveImgOn ? "开" : "关"}</span>
                 </div>
                 <span style="font-size:11px;opacity:0.75">Token: ${w.usage.totalTokens.toLocaleString()}</span>
               </div>
@@ -548,7 +582,8 @@ function renderWorkerDrawer(data: UiPayload): void {
     document.activeElement === thinkSel;
   const imgOverrideVal = w.imageOverride ?? "default";
   const thinkVal = w.thinkingEffort ?? "default";
-  const controlsSig = `${w.name}:${w.provider}:${w.model}:${imgOverrideVal}:${thinkVal}:${w.status}:${w.workspaceMode}:${data.catalog.models.length}`;
+  const caps = resolveWorkerEffectiveCaps(w, data.catalog.models);
+  const controlsSig = `${w.name}:${w.provider}:${w.model}:${imgOverrideVal}:${thinkVal}:${caps.defaultImgText}:${caps.defaultThink}:${w.status}:${w.workspaceMode}:${data.catalog.models.length}`;
   if (controlsSig !== lastDrawerControlsSig && !isEditingControl) {
     lastDrawerControlsSig = controlsSig;
     modelSel.disabled = w.status === "working";
@@ -568,8 +603,17 @@ function renderWorkerDrawer(data: UiPayload): void {
         })
         .join("");
 
+    const defaultImgOpt = imgSel.querySelector<HTMLOptionElement>('option[value="default"]');
+    if (defaultImgOpt) {
+      defaultImgOpt.textContent = `识图: 默认(${caps.defaultImgText})`;
+    }
     imgSel.disabled = w.status === "working";
     imgSel.value = imgOverrideVal;
+
+    const defaultThinkOpt = thinkSel.querySelector<HTMLOptionElement>('option[value="default"]');
+    if (defaultThinkOpt) {
+      defaultThinkOpt.textContent = `推理: 默认(${caps.defaultThink})`;
+    }
     thinkSel.disabled = w.status === "working";
     thinkSel.value = thinkVal;
 
@@ -673,6 +717,7 @@ function renderWorkerDrawer(data: UiPayload): void {
       <strong>基本信息</strong>
       <div>角色: ${escapeHtml(w.role)}</div>
       <div>模型: ${escapeHtml(w.provider)} / ${escapeHtml(w.model)}</div>
+      <div>当前生效能力: 推理=${escapeHtml(caps.effectiveThink)} · 识图=${caps.effectiveImgOn ? "开" : "关"}</div>
       <div>工作区模式: ${escapeHtml(w.workspaceMode)}${w.branchName ? ` (${escapeHtml(w.branchName)})` : ""}</div>
       <div>目录: ${escapeHtml(w.workspaceDir)}</div>
       ${w.sessionId ? `<div>持久化会话: ${escapeHtml(w.sessionId)}</div>` : ""}

@@ -11,7 +11,8 @@ description: >-
 
 ## 核心原则（省 Token + 官方原装 UI）
 
-1. **双面板同步开启（官方原装 Swarm + DSH 蜂群交互面板）**：新建蜂群（`action="new"`）时，务必将当前会话的 `Conversation ID`（或环境变量 `$ANTIGRAVITY_CONVERSATION_ID`）传入 `conversationId`，并可传入 `plan` 分组；这样反重力官方原装 **[Swarm](sidecar://swarm/swarm_board/)** 面板就会自动显示实时 **Overview、Board、Members（含状态闪烁与步数）与 `@mention` Graph**。与此同时，若当前会话已挂载 `dsh_swarm_panel`，**必须立即调用一次 `dsh_swarm_panel({})`** 自动在右侧边栏同步打开「DSH 蜂群」交互面板（供查看单只 `dsh` 小蜜蜂完整实时 Trace、0 Token `@` 定向修改与切换模型），并在回复中附上官方原装面板链接 `[Swarm](sidecar://swarm/swarm_board/)`，实现双面板并排协作。
+1. **双面板同步开启（官方原装 Swarm + DSH 蜂群交互面板）**：
+   - 若当前会话已挂载 `dsh_swarm_panel`，**新建蜂群时务必直接调用 `dsh_swarm_panel({ action: "new", conversationId, title, workspaceRoot, plan })`**（把当前会话的 `Conversation ID` 或 `$ANTIGRAVITY_CONVERSATION_ID` 传入 `conversationId`），**一步完成建群并自动在右侧边栏打开「DSH 蜂群」交互面板**（不要拆成 `dsh_swarm(new)` + `dsh_swarm_panel({})` 两步以免漏调）；随后 `add` / `wait` / `merge` / `finish` 继续使用 `dsh_swarm`，并在回复中附上官方原装面板链接 `[Swarm](sidecar://swarm/swarm_board/)`，实现双面板并排协作。
 2. **双通道调用**：
    - 若当前对话已挂载 `mcp_dsh-swarm_swarm_dsh_swarm`，直接调用该 MCP 工具；
    - 若因尚未重启客户端导致当前对话暂未注入新插件工具声明，直接通过终端调用等价共享守护 CLI（插件目录通常位于 `~/.gemini/config/plugins/dsh-swarm`，以下以 `<PLUGIN_ROOT>` 代指；Windows PowerShell 下请用位置参数 `--key value` 或通过 stdin `-` 传 JSON，避免引号被剥离）：
