@@ -2,6 +2,11 @@
 
 # DSH 蜂群 (`dsh-swarm`)
 
+<p align="center">
+    <a href="https://linux.do" alt="LINUX DO">
+            <img src="https://img.shields.io/badge/LINUX-DO-FFB003.svg?logo=data:image/svg%2bxml;base64,DQo8c3ZnIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgd2lkdGg9IjEwMCIgaGVpZ2h0PSIxMDAiPjxwYXRoIGQ9Ik00Ni.44Di0uMDU1aDYuMjVxMjMuOTY5IDIuMDYyIDM4IDIxLjQyNmM5LjI1OCA3Ljc3NiA4LjIxNTYgOC4Ljg4NzUgMjU1NWXEtMi4wNjQgMjMuOTY4LTIxLjQzIDM4LTExLjUxMiIA3Ljg4NS0yNS40NDUgOC44NzhoLTYuMjVxLTIzLjk3LTIuMDY0NC0LTM4LjAwNC0yMS4xMDEuOTkxMDMxLjAzMC0uMC4IDI5LjA0NyAzLjU2MiAzNy41MjcuNjA0IDQ2LjgyMS0uMDU2IiBzdHlsZT0ic3Ryb2tlOm5vbmU7ZmlsbC1ydWxlOmV2ZW5vZGQ7ZmlsbDojZWNlY2VjO2ZpbGwtb3BhY2l0eToxIi8+PHBhdGggZD0iTTQ3LjI2NiAyLjkNTN3eyMi41MS0uNjUgMzcuNzc3ODE1NTLjczOGE0IDQOS43IDQOS43IDAgMCAwIDEgNi44NjcgMTAuMTU3cS00MS41OTkwMTkyLTgzLjkzIDAgLTgzLjkzIDAgOS43NS0xOC42MTYgMzAuMDI0LTI0LjM4N2E2MSA2MSAwIDAgMSA5LjI2Mi0xLjUwOCIgc3R5bGU9InN0cm9rZTpub25lOm5vZmlsbC1ydWxlOmV2ZW5vZGQ7ZmlsbDojIzE5MTkxOTtmaWxsLW9wY2l0eToxIi8+PHBhdGggZD0iTTcuOTggNzAuOTI2YzI3Ljk3Ny0uMDM1IDU1Ljk1NCAwIDgzLjkzLjExM1E4My40MjYgODcuNDczIDY2LjEzIDk0LjA4NnEtMTguODEgNi41NDQtMzYuODMyLTEuODk4LTE0LjIwMy03LjA5LTIxLjMxNy0yMS4yNjIiIHN0eWxlPSJzdHJva2U6bm9uZTtmaWxsLXJ1bGU6ZXZlbm9kZDtmaWxsOiNmOWFmMDA7ZmlsbC1vcGFjaXR5OjEiLz48L3N2Zz4=" /></a>
+</p>
+
 面向 **Google Antigravity** 的异构多模型蜂群（Swarm）MCP 插件与交互面板，由本机 **DeepSeek Harness (`dsh`)** 驱动后台 Worker 协作。
 
 > **核心价值**：主对话（如 Gemini）仅负责**任务编排与最终验收**；所有后台 Worker（`deepseek-v4-pro`、`glm-5.4`、`kimi-k3.1-pro`、`hy4std` 等）之间的编码、测试、互审与 `@mention` 自动接力全部在本机 `dsh` 进程内闭环完成，**中间多轮协作消耗 0 Gemini Token**，并实时镜像到 Antigravity 官方原装 `Swarm` 侧边栏面板。
