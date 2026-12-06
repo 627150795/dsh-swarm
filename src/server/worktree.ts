@@ -130,6 +130,28 @@ export async function prepareWorkspace(
     } catch {
       // ignore
     }
+
+    // 固化 share 拷贝基准快照，确保后续变更列表与合并仅提取 Worker 自身的增量改动
+    try {
+      const { stdout: dirty } = await runGit(worktreePath, ["status", "--porcelain"]);
+      if (dirty.trim()) {
+        await runGit(worktreePath, ["add", "-A"]);
+        await runGit(worktreePath, [
+          "-c",
+          "user.name=dsh-swarm",
+          "-c",
+          "user.email=dsh-swarm@local",
+          "-c",
+          "commit.gpgsign=false",
+          "commit",
+          "-m",
+          "[dsh-swarm] share baseline",
+        ]);
+      }
+      await runGit(repoTop, ["update-ref", getBaselineRef(branchName), branchName]);
+    } catch {
+      // ignore baseline snapshot failure
+    }
   }
 
   return {
@@ -137,6 +159,10 @@ export async function prepareWorkspace(
     branchName,
     worktreePath,
   };
+}
+
+function getBaselineRef(branchName: string): string {
+  return `refs/dsh-swarm-baseline/${branchName.replace(/^dsh-swarm\//, "")}`;
 }
 
 export async function getWorkspaceChanges(
@@ -170,6 +196,59 @@ export async function getWorkspaceChanges(
   }
 }
 
+async function applyPatchWithFallback(
+  repoTop: string,
+  patch: string,
+  label: string,
+): Promise<{ alreadyApplied?: boolean }> {
+  const execApply = (extraArgs: string[]): Promise<void> =>
+    new Promise<void>((resolveApply, rejectApply) => {
+      const child = execFile(
+        "git",
+        ["apply", "--whitespace=nowarn", ...extraArgs, "-"],
+        { cwd: repoTop, maxBuffer: 16 * 1024 * 1024 },
+        (err, _stdout, stderr) => {
+          if (err) {
+            const detail = stderr?.trim() || err.message;
+            rejectApply(new Error(detail));
+          } else {
+            resolveApply();
+          }
+        },
+      );
+      child.stdin?.write(patch);
+      child.stdin?.end();
+    });
+
+  try {
+    await execApply([]);
+    return {};
+  } catch (directErr) {
+    // 幂等检查：若改动已经完全存在于主工作区（例如此前已合并过未提交修改），直接跳过而不报错
+    try {
+      await execApply(["--reverse", "--check"]);
+      return { alreadyApplied: true };
+    } catch {
+      // ignore, try 3way next
+    }
+
+    try {
+      await execApply(["--3way"]);
+      return {};
+    } catch (threeWayErr) {
+      const reason =
+        threeWayErr instanceof Error
+          ? threeWayErr.message
+          : directErr instanceof Error
+            ? directErr.message
+            : String(threeWayErr);
+      throw new Error(
+        `合并 ${label} 时发生文件冲突或补丁无法自动应用（已尝试 --3way）：${reason}`,
+      );
+    }
+  }
+}
+
 export async function mergeWorkerWorkspace(
   worker: WorkerState,
   workspaceRoot: string,
@@ -186,18 +265,30 @@ export async function mergeWorkerWorkspace(
     throw new Error(`主目录 "${workspaceRoot}" 不是 Git 仓库，无法合并。`);
   }
 
-  // 把 worktree 中的所有未提交修改暂存并生成一个临时 commit，然后 cherry-pick / diff-apply 到主目录
+  // 把 worktree 中的 commit 及未提交修改汇总为 patch 应用到主工作区
   const wt = worker.worktreePath;
   const changes = await getWorkspaceChanges(worker);
 
-  // 先检查 worktree 分支相对主仓库 HEAD 是否已有提交
+  // 优先相对 share 基线 ref（如有）计算增量 commit，避免把主工作区原有未提交/未追踪文件算成 Worker 改动
+  let baseRef = "HEAD";
+  if (worker.branchName) {
+    const candidate = getBaselineRef(worker.branchName);
+    try {
+      await runGit(repoTop, ["rev-parse", "--verify", candidate]);
+      baseRef = candidate;
+    } catch {
+      baseRef = "HEAD";
+    }
+  }
+
+  // 先检查 worktree 分支相对基准是否已有提交
   let hasCommits = false;
   if (worker.branchName) {
     try {
       const { stdout } = await runGit(repoTop, [
         "rev-list",
         "--count",
-        `HEAD..${worker.branchName}`,
+        `${baseRef}..${worker.branchName}`,
       ]);
       hasCommits = Number.parseInt(stdout.trim(), 10) > 0;
     } catch {
@@ -212,57 +303,83 @@ export async function mergeWorkerWorkspace(
     };
   }
 
-  // 将未提交修改打包为 diff 应用到主工作区
   let appliedCount = 0;
+  let skippedAsAlreadyApplied = false;
+
   if (hasCommits && worker.branchName) {
     const { stdout: branchDiff } = await runGit(repoTop, [
       "diff",
       "--binary",
-      `HEAD..${worker.branchName}`,
+      `${baseRef}..${worker.branchName}`,
     ]);
     if (branchDiff.trim()) {
-      await new Promise<void>((resolveApply, rejectApply) => {
-        const child = execFile(
-          "git",
-          ["apply", "--whitespace=nowarn", "-"],
-          { cwd: repoTop, maxBuffer: 16 * 1024 * 1024 },
-          (err) => {
-            if (err) rejectApply(err);
-            else resolveApply();
-          },
-        );
-        child.stdin?.write(branchDiff);
-        child.stdin?.end();
-      });
-      appliedCount += 1;
+      const applyRes = await applyPatchWithFallback(
+        repoTop,
+        branchDiff,
+        `@${worker.name} (${worker.branchName})`,
+      );
+      if (applyRes.alreadyApplied) {
+        skippedAsAlreadyApplied = true;
+      } else {
+        const { stdout: nameList } = await runGit(repoTop, [
+          "diff",
+          "--name-only",
+          `${baseRef}..${worker.branchName}`,
+        ]);
+        const count = nameList
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean).length;
+        appliedCount += Math.max(1, count);
+      }
     }
   }
 
-  // 再把 worktree 里尚未 commit 的修改和 untracked 文件同步过去
+  // 再把 worktree 里尚未 commit 的修改和 untracked 文件同步过去，并在 finally 里恢复 worktree 暂存区干净
   if (changes.length > 0) {
-    await runGit(wt, ["add", "-A"]);
-    const { stdout: stagedDiff } = await runGit(wt, ["diff", "--cached", "--binary"]);
-    if (stagedDiff.trim()) {
-      await new Promise<void>((resolveApply, rejectApply) => {
-        const child = execFile(
-          "git",
-          ["apply", "--whitespace=nowarn", "-"],
-          { cwd: repoTop, maxBuffer: 16 * 1024 * 1024 },
-          (err) => {
-            if (err) rejectApply(err);
-            else resolveApply();
-          },
-        );
-        child.stdin?.write(stagedDiff);
-        child.stdin?.end();
-      });
+    let stagedCount = 0;
+    let stagedDiff = "";
+    try {
+      await runGit(wt, ["add", "-A"]);
+      const diffRes = await runGit(wt, ["diff", "--cached", "--binary"]);
+      stagedDiff = diffRes.stdout;
+      const namesRes = await runGit(wt, ["diff", "--cached", "--name-only"]);
+      stagedCount = namesRes.stdout
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean).length;
+    } finally {
+      try {
+        await runGit(wt, ["reset"]);
+      } catch {
+        // ignore reset failure
+      }
     }
-    appliedCount += changes.length;
+
+    if (stagedDiff.trim()) {
+      const applyRes = await applyPatchWithFallback(
+        repoTop,
+        stagedDiff,
+        `@${worker.name} (工作区 ${wt})`,
+      );
+      if (applyRes.alreadyApplied) {
+        skippedAsAlreadyApplied = true;
+      } else {
+        appliedCount += Math.max(changes.length, stagedCount);
+      }
+    }
+  }
+
+  if (appliedCount === 0 && skippedAsAlreadyApplied) {
+    return {
+      mergedFiles: 0,
+      message: `成员 @${worker.name} (${worker.branchName ?? wt}) 的改动已存在于主工作区 (${repoTop})，跳过重复合并。`,
+    };
   }
 
   return {
     mergedFiles: appliedCount,
-    message: `已将 @${worker.name} (${worker.branchName ?? wt}) 的改动合并到主工作区 (${repoTop})。`,
+    message: `已将 @${worker.name} (${worker.branchName ?? wt}) 的 ${appliedCount} 项改动合并到主工作区 (${repoTop})。`,
   };
 }
 
@@ -287,6 +404,11 @@ export async function cleanupWorkerWorkspace(
     if (worker.branchName) {
       try {
         await runGit(repoTop, ["branch", "-D", worker.branchName]);
+      } catch {
+        // ignore
+      }
+      try {
+        await runGit(repoTop, ["update-ref", "-d", getBaselineRef(worker.branchName)]);
       } catch {
         // ignore
       }

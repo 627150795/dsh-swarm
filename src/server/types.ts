@@ -129,6 +129,7 @@ export interface SwarmSummary {
   id: string;
   title: string;
   workspaceRoot: string;
+  conversationId?: string;
   workerCount: number;
   workingCount: number;
   messageCount: number;

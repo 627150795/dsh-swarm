@@ -1,4 +1,4 @@
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -79,6 +79,49 @@ function clampTrace(trace: TraceEntry[]): void {
   }
 }
 
+/**
+ * 跨平台强制终止子进程及其派生出的整棵孙进程树，防止 Windows 下残余僵尸进程占用文件锁与 CPU。
+ */
+export function killProcessTree(child: ChildProcess): void {
+  const pid = child.pid;
+  if (!pid || child.killed || child.exitCode !== null) {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // ignore
+    }
+    return;
+  }
+
+  if (process.platform === "win32") {
+    try {
+      spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+        timeout: 5000,
+      });
+    } catch {
+      // ignore
+    }
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // ignore
+    }
+    return;
+  }
+
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // ignore
+    }
+  }
+}
+
 export class SwarmOrchestrator {
   private httpServer: Server | null = null;
   private internalApiUrl = "";
@@ -86,7 +129,9 @@ export class SwarmOrchestrator {
   private swarmsCache = new Map<string, SwarmState>();
   private runningChildren = new Map<string, ChildProcess>(); // key: `${swarmId}:${workerName}`
   private workerLastEventAt = new Map<string, number>();
-  private workerStallAlerted = new Set<string>();
+  private workerStallAlertCount = new Map<string, number>();
+  private workerLastStallAlertAt = new Map<string, number>();
+  private swarmLogicalStallAlertedSeq = new Map<string, number>();
   private watchdogTimer: NodeJS.Timeout | null = null;
   private idleWaiters = new Set<() => void>();
   private defaultWorkspaceRoot: string;
@@ -109,6 +154,7 @@ export class SwarmOrchestrator {
       });
       this.swarmsCache.set(this.activeSwarm.id, this.activeSwarm);
       saveSwarmState(this.activeSwarm);
+      setActiveSwarmId(this.activeSwarm.id);
     }
   }
 
@@ -133,6 +179,11 @@ export class SwarmOrchestrator {
       });
     });
 
+    // 彻底关闭服务端默认 300s requestTimeout，避免长 wait (>5分钟) 触发 read ECONNRESET
+    server.requestTimeout = 0;
+    server.headersTimeout = 0;
+    server.keepAliveTimeout = 0;
+
     await new Promise<void>((resolveListen, rejectListen) => {
       server.once("error", rejectListen);
       server.listen(0, "127.0.0.1", () => {
@@ -156,37 +207,121 @@ export class SwarmOrchestrator {
 
   private startWatchdog(): void {
     if (this.watchdogTimer) return;
-    const stallMs = Math.max(
-      30_000,
-      Number(process.env.DSH_SWARM_STALL_TIMEOUT_SEC || 300) * 1000,
+    const stallSec = Math.max(1, Number(process.env.DSH_SWARM_STALL_TIMEOUT_SEC || 300));
+    const stallMs = stallSec * 1000;
+    const intervalMs = Math.max(
+      250,
+      Number(process.env.DSH_SWARM_WATCHDOG_INTERVAL_SEC || 30) * 1000,
     );
+    const defaultLogicalSec = process.env.DSH_SWARM_STALL_TIMEOUT_SEC
+      ? Math.max(1, Math.floor(stallSec))
+      : 180;
+    const logicalStallMs =
+      Math.max(1, Number(process.env.DSH_SWARM_LOGICAL_STALL_SEC || defaultLogicalSec)) * 1000;
+
+    const donePrefixRe = /^(@[A-Za-z0-9_-]+[\s,:–—-]*)*(?:\*\*|\*|`|_)?\[done\]/i;
+
     this.watchdogTimer = setInterval(() => {
       const now = Date.now();
+
+      // 1. 进程静默检测：某个 running worker 长期无 stdout 事件，最多周期提醒 3 次
       for (const [key, child] of this.runningChildren.entries()) {
         if (child.killed || child.exitCode !== null) continue;
         const sep = key.indexOf(":");
         if (sep <= 0) continue;
         const swarmId = key.slice(0, sep);
         const workerName = key.slice(sep + 1);
-        const swarm = this.swarmsCache.get(swarmId) ?? (this.activeSwarm.id === swarmId ? this.activeSwarm : undefined);
+        const swarm =
+          this.swarmsCache.get(swarmId) ??
+          (this.activeSwarm.id === swarmId ? this.activeSwarm : undefined);
         const worker = swarm?.workers[workerName];
         if (!swarm || !worker || worker.status !== "working") continue;
+
         const lastAt = this.workerLastEventAt.get(key) ?? worker.updatedAt ?? now;
-        if (now - lastAt >= stallMs && !this.workerStallAlerted.has(key)) {
-          this.workerStallAlerted.add(key);
+        const alertCount = this.workerStallAlertCount.get(key) ?? 0;
+        const lastAlertAt = this.workerLastStallAlertAt.get(key) ?? lastAt;
+        if (alertCount < 3 && now - lastAt >= stallMs && now - lastAlertAt >= stallMs) {
+          const nextCount = alertCount + 1;
+          this.workerStallAlertCount.set(key, nextCount);
+          this.workerLastStallAlertAt.set(key, now);
           const idleSec = Math.round((now - lastAt) / 1000);
-          worker.currentActivity = `疑似静默卡顿（已 ${idleSec}s 无输出，已通知 @coordinator）`;
-          this.pushTrace(worker, "system", `看门狗告警：已静默 ${idleSec}s 无输出`);
+          worker.currentActivity = `疑似静默卡顿（已 ${idleSec}s 无输出，第 ${nextCount}/3 次提醒）`;
+          this.pushTrace(worker, "system", `看门狗告警 (${nextCount}/3)：已静默 ${idleSec}s 无输出`);
           this.appendMessage(swarm, {
             author: "system",
             authorKind: "system",
-            content: `⚠️ [Watchdog] @coordinator 成员 @${worker.name} 已连续 ${idleSec}s 未产生任何新事件，当前活动: ${worker.currentActivity}；建议检查或中断重试。`,
+            content: `⚠️ [Watchdog] @coordinator 成员 @${worker.name} 已连续 ${idleSec}s 未产生任何新事件（第 ${nextCount}/3 次提醒），当前活动: ${worker.currentActivity}；建议检查或中断重试。`,
             autoWake: false,
           });
           saveSwarmState(swarm);
         }
       }
-    }, 30_000);
+
+      // 2. 逻辑卡死检测（对标官方 swarm_monitor）：全员空闲但尚未结案，通知 @coordinator 介入
+      for (const swarm of this.swarmsCache.values()) {
+        const activeWorkers = Object.values(swarm.workers).filter((w) => w.status !== "killed");
+        if (activeWorkers.length === 0) continue;
+        if (activeWorkers.some((w) => w.status === "working" || Boolean(w.pendingWakePrompt))) {
+          continue;
+        }
+        if (swarm.messages.length === 0) continue;
+
+        let lastNonWatchdog: BoardMessage | undefined;
+        let lastCoordMsg: BoardMessage | undefined;
+        for (let i = swarm.messages.length - 1; i >= 0; i -= 1) {
+          const m = swarm.messages[i];
+          if (!lastCoordMsg && m.authorKind === "coordinator") {
+            lastCoordMsg = m;
+          }
+          if (
+            !lastNonWatchdog &&
+            !(m.author === "system" && m.content.includes("[Watchdog]"))
+          ) {
+            lastNonWatchdog = m;
+          }
+          if (lastNonWatchdog && lastCoordMsg) break;
+        }
+
+        if (!lastNonWatchdog) continue;
+        // 已有总控 [done] 结案且之后无新非看门狗消息 → 自动静默，不再打扰
+        if (
+          lastCoordMsg &&
+          donePrefixRe.test(lastCoordMsg.content.trim()) &&
+          lastNonWatchdog.seq <= lastCoordMsg.seq
+        ) {
+          continue;
+        }
+
+        if (now - lastNonWatchdog.ts < logicalStallMs) continue;
+        if (this.swarmLogicalStallAlertedSeq.get(swarm.id) === lastNonWatchdog.seq) {
+          continue;
+        }
+
+        const unfinishedNames = activeWorkers
+          .filter((w) => {
+            if (w.status === "error") return true;
+            let lastWorkerMsg: BoardMessage | undefined;
+            for (let i = swarm.messages.length - 1; i >= 0; i -= 1) {
+              if (swarm.messages[i].author === w.name) {
+                lastWorkerMsg = swarm.messages[i];
+                break;
+              }
+            }
+            return !lastWorkerMsg || !donePrefixRe.test(lastWorkerMsg.content.trim());
+          })
+          .map((w) => `@${w.name}(${w.status})`);
+
+        const idleSec = Math.round((now - lastNonWatchdog.ts) / 1000);
+        this.swarmLogicalStallAlertedSeq.set(swarm.id, lastNonWatchdog.seq);
+        this.appendMessage(swarm, {
+          author: "system",
+          authorKind: "system",
+          content: `⚠️ [Watchdog] @coordinator 蜂群当前全员空闲但尚未结案（最后有效消息 #${lastNonWatchdog.seq} 来自 @${lastNonWatchdog.author}，已静默 ${idleSec}s${unfinishedNames.length > 0 ? `；未完结成员: ${unfinishedNames.join(", ")}` : ""}），请检查是否漏写 @ 交接、需要切换模型或执行 finish。`,
+          autoWake: false,
+        });
+        saveSwarmState(swarm);
+      }
+    }, intervalMs);
     this.watchdogTimer.unref?.();
   }
 
@@ -227,11 +362,7 @@ export class SwarmOrchestrator {
       this.ownsDaemonFile = false;
     }
     for (const [, child] of this.runningChildren) {
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // ignore
-      }
+      killProcessTree(child);
     }
     this.runningChildren.clear();
     if (this.httpServer) {
@@ -294,49 +425,107 @@ export class SwarmOrchestrator {
     }
     this.swarmsCache.set(created.id, created);
     this.activeSwarm = created;
+    setActiveSwarmId(created.id);
     syncNativeSwarmView(created, undefined, true);
     saveSwarmState(created);
     return created;
   }
 
-  setTitle(title: string): SwarmState {
-    this.activeSwarm.title = title.trim() || this.activeSwarm.title;
-    syncNativeSwarmView(this.activeSwarm);
-    saveSwarmState(this.activeSwarm);
-    return this.activeSwarm;
-  }
-
-  setWorkspaceRoot(workspaceRoot: string): SwarmState {
-    this.activeSwarm.workspaceRoot = resolve(workspaceRoot);
-    syncNativeSwarmView(this.activeSwarm);
-    saveSwarmState(this.activeSwarm);
-    return this.activeSwarm;
-  }
-
-  setConversationId(conversationId: string): SwarmState {
+  private findSwarmByConversationId(conversationId: string): SwarmState | null {
     const trimmed = conversationId.trim();
-    if (!trimmed) return this.activeSwarm;
-    const changed = this.activeSwarm.conversationId !== trimmed;
-    this.activeSwarm.conversationId = trimmed;
-    if (changed) {
-      this.activeSwarm.lastSyncedBoardSeq = 0;
+    if (!trimmed) return null;
+
+    let bestCached: SwarmState | null = null;
+    for (const s of this.swarmsCache.values()) {
+      if (s.conversationId === trimmed) {
+        if (!bestCached || s.updatedAt > bestCached.updatedAt) {
+          bestCached = s;
+        }
+      }
     }
-    syncNativeSwarmView(this.activeSwarm, undefined, changed);
-    saveSwarmState(this.activeSwarm);
+    if (bestCached) return bestCached;
+
+    for (const summary of listSwarmSummaries()) {
+      if (summary.conversationId === trimmed) {
+        const loaded = this.getSwarmById(summary.id);
+        if (loaded) return loaded;
+      }
+    }
+    return null;
+  }
+
+  private resolveTargetSwarm(options?: {
+    swarmId?: string;
+    conversationId?: string;
+  }): SwarmState {
+    const reqSwarmId = options?.swarmId?.trim();
+    if (reqSwarmId) {
+      const target = this.getSwarmById(reqSwarmId);
+      if (!target) {
+        throw new Error(`未找到蜂群 "${reqSwarmId}"`);
+      }
+      return target;
+    }
+
+    const reqConvId = options?.conversationId?.trim();
+    if (reqConvId) {
+      const matched = this.findSwarmByConversationId(reqConvId);
+      if (matched) {
+        return matched;
+      }
+    }
+
     return this.activeSwarm;
   }
 
-  setPlan(plan: SwarmPlan): SwarmState {
-    this.activeSwarm.plan = plan;
-    syncNativeSwarmView(this.activeSwarm);
-    saveSwarmState(this.activeSwarm);
-    return this.activeSwarm;
+  setTitle(title: string, swarmId?: string): SwarmState {
+    const swarm = swarmId ? this.getSwarmById(swarmId) : this.activeSwarm;
+    if (!swarm) throw new Error(`未找到蜂群 "${swarmId}"`);
+    swarm.title = title.trim() || swarm.title;
+    syncNativeSwarmView(swarm);
+    saveSwarmState(swarm);
+    return swarm;
   }
 
-  setMaxAutoWakes(maxAutoWakes: number): SwarmState {
-    this.activeSwarm.maxAutoWakes = Math.max(0, Math.min(100, Math.floor(maxAutoWakes)));
-    saveSwarmState(this.activeSwarm);
-    return this.activeSwarm;
+  setWorkspaceRoot(workspaceRoot: string, swarmId?: string): SwarmState {
+    const swarm = swarmId ? this.getSwarmById(swarmId) : this.activeSwarm;
+    if (!swarm) throw new Error(`未找到蜂群 "${swarmId}"`);
+    swarm.workspaceRoot = resolve(workspaceRoot);
+    syncNativeSwarmView(swarm);
+    saveSwarmState(swarm);
+    return swarm;
+  }
+
+  setConversationId(conversationId: string, swarmId?: string): SwarmState {
+    const swarm = swarmId ? this.getSwarmById(swarmId) : this.activeSwarm;
+    if (!swarm) throw new Error(`未找到蜂群 "${swarmId}"`);
+    const trimmed = conversationId.trim();
+    if (!trimmed) return swarm;
+    const changed = swarm.conversationId !== trimmed;
+    swarm.conversationId = trimmed;
+    if (changed) {
+      swarm.lastSyncedBoardSeq = 0;
+    }
+    syncNativeSwarmView(swarm, undefined, changed);
+    saveSwarmState(swarm);
+    return swarm;
+  }
+
+  setPlan(plan: SwarmPlan, swarmId?: string): SwarmState {
+    const swarm = swarmId ? this.getSwarmById(swarmId) : this.activeSwarm;
+    if (!swarm) throw new Error(`未找到蜂群 "${swarmId}"`);
+    swarm.plan = plan;
+    syncNativeSwarmView(swarm);
+    saveSwarmState(swarm);
+    return swarm;
+  }
+
+  setMaxAutoWakes(maxAutoWakes: number, swarmId?: string): SwarmState {
+    const swarm = swarmId ? this.getSwarmById(swarmId) : this.activeSwarm;
+    if (!swarm) throw new Error(`未找到蜂群 "${swarmId}"`);
+    swarm.maxAutoWakes = Math.max(0, Math.min(100, Math.floor(maxAutoWakes)));
+    saveSwarmState(swarm);
+    return swarm;
   }
 
   private getSwarmById(swarmId: string): SwarmState | null {
@@ -727,8 +916,8 @@ export class SwarmOrchestrator {
           ts: Date.now(),
           author: "system",
           authorKind: "system",
-          content: skippedReason,
-          mentions: [],
+          content: `⚠️ @coordinator ${skippedReason}`,
+          mentions: ["coordinator"],
         });
       }
     }
@@ -831,14 +1020,11 @@ export class SwarmOrchestrator {
     const child = this.runningChildren.get(key);
     worker.pendingWakePrompt = undefined;
     if (child) {
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // ignore
-      }
+      killProcessTree(child);
       this.runningChildren.delete(key);
-    this.workerLastEventAt.delete(key);
-    this.workerStallAlerted.delete(key);
+      this.workerLastEventAt.delete(key);
+      this.workerStallAlertCount.delete(key);
+      this.workerLastStallAlertAt.delete(key);
     }
     if (worker.status === "working") {
       worker.status = "waiting";
@@ -851,6 +1037,19 @@ export class SwarmOrchestrator {
       this.notifyIdleWaiters();
     }
     return worker;
+  }
+
+  interruptAllWorkers(swarmId?: string): WorkerState[] {
+    const swarm = swarmId ? this.getSwarmById(swarmId) : this.activeSwarm;
+    if (!swarm) throw new Error(`未找到蜂群 "${swarmId}"`);
+    const targets = Object.values(swarm.workers).filter(
+      (w) => w.status === "working" || Boolean(w.pendingWakePrompt),
+    );
+    const interrupted: WorkerState[] = [];
+    for (const worker of targets) {
+      interrupted.push(this.interruptWorker(worker.name, swarm.id));
+    }
+    return interrupted;
   }
 
   async mergeWorker(
@@ -1276,6 +1475,13 @@ export class SwarmOrchestrator {
       worker.updatedAt = Date.now();
       this.pushTrace(worker, "error", "子进程启动失败", worker.lastError);
       emitNativeWorkerError(swarm, worker, worker.lastError);
+      this.appendMessage(swarm, {
+        author: worker.name,
+        authorKind: "worker",
+        authorModel: worker.model,
+        content: `[执行异常] @coordinator 成员 @${worker.name} 子进程启动失败：${worker.lastError}`,
+        autoWake: false,
+      });
       syncNativeSwarmView(swarm);
       saveSwarmState(swarm);
       this.notifyIdleWaiters();
@@ -1319,20 +1525,23 @@ export class SwarmOrchestrator {
         DSH_HOME: catalog.dshHome,
         DSH_PERMISSION_MODE: "danger-full-access",
       },
+      detached: process.platform !== "win32",
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
 
     this.runningChildren.set(key, child);
     this.workerLastEventAt.set(key, Date.now());
-    this.workerStallAlerted.delete(key);
+    this.workerStallAlertCount.delete(key);
+    this.workerLastStallAlertAt.delete(key);
 
     const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
     rl.on("line", (line) => {
       const trimmed = line.trim();
       if (!trimmed) return;
       this.workerLastEventAt.set(key, Date.now());
-      this.workerStallAlerted.delete(key);
+      this.workerStallAlertCount.delete(key);
+      this.workerLastStallAlertAt.delete(key);
       let ev: Record<string, unknown>;
       try {
         ev = JSON.parse(trimmed) as Record<string, unknown>;
@@ -1427,7 +1636,8 @@ export class SwarmOrchestrator {
 
     this.runningChildren.delete(key);
     this.workerLastEventAt.delete(key);
-    this.workerStallAlerted.delete(key);
+    this.workerStallAlertCount.delete(key);
+    this.workerLastStallAlertAt.delete(key);
 
     // 如果已经被手动 kill 或中断并清空状态，尊重当前状态
     if (worker.status === "killed") {
@@ -1472,7 +1682,7 @@ export class SwarmOrchestrator {
         author: worker.name,
         authorKind: "worker",
         authorModel: worker.model,
-        content: `[执行异常] ${errMsg}`,
+        content: `[执行异常] @coordinator 成员 @${worker.name} 执行失败：${errMsg}（请检查追踪日志、切换模型或重试）`,
         autoWake: false,
       });
     }
@@ -1520,10 +1730,13 @@ export class SwarmOrchestrator {
   }
 
   async buildUiPayload(options?: {
+    swarmId?: string;
     traceWorker?: string;
     refreshModels?: boolean;
   }): Promise<Record<string, unknown>> {
-    const swarm = this.getActiveSwarm();
+    const swarm = options?.swarmId
+      ? this.getSwarmById(options.swarmId) ?? this.getActiveSwarm()
+      : this.getActiveSwarm();
     const catalog = await this.getCatalog(options?.refreshModels ?? false);
     const changesByWorker = await this.getAllChanges(swarm.id);
 
@@ -1583,6 +1796,10 @@ export class SwarmOrchestrator {
     const action = typeof args.action === "string" ? args.action : "status";
     let summaryText = "";
 
+    const reqSwarmId =
+      typeof args.swarmId === "string" && args.swarmId.trim()
+        ? args.swarmId.trim()
+        : undefined;
     const workspaceRoot =
       typeof args.workspaceRoot === "string" && args.workspaceRoot.trim()
         ? args.workspaceRoot.trim()
@@ -1606,31 +1823,37 @@ export class SwarmOrchestrator {
     const plan =
       args.plan && typeof args.plan === "object" ? (args.plan as SwarmPlan) : undefined;
 
-    if (workspaceRoot && action !== "new") {
-      this.setWorkspaceRoot(workspaceRoot);
-    }
-    if (conversationId && action !== "new") {
-      this.setConversationId(conversationId);
-    }
-    if (typeof args.maxAutoWakes === "number") {
-      this.setMaxAutoWakes(args.maxAutoWakes);
+    let targetSwarm: SwarmState = this.activeSwarm;
+    if (action !== "new" && action !== "models" && action !== "policy") {
+      targetSwarm = this.resolveTargetSwarm({
+        swarmId: reqSwarmId,
+        conversationId,
+      });
+      if (workspaceRoot) {
+        this.setWorkspaceRoot(workspaceRoot, targetSwarm.id);
+      }
+      if (conversationId && (!targetSwarm.conversationId || reqSwarmId)) {
+        this.setConversationId(conversationId, targetSwarm.id);
+      }
+      if (typeof args.maxAutoWakes === "number") {
+        this.setMaxAutoWakes(args.maxAutoWakes, targetSwarm.id);
+      }
     }
 
     switch (action) {
       case "status": {
-        summaryText = this.buildCompactStateText(this.getActiveSwarm());
+        summaryText = this.buildCompactStateText(targetSwarm);
         break;
       }
       case "board": {
-        const swarm = this.getActiveSwarm();
         const limit =
           typeof args.limit === "number" && Number.isFinite(args.limit)
             ? Math.max(1, Math.min(200, Math.floor(args.limit)))
             : 30;
-        const sliced = swarm.messages.slice(-limit);
+        const sliced = targetSwarm.messages.slice(-limit);
         summaryText =
           sliced.length === 0
-            ? `蜂群「${swarm.title}」(#${swarm.id}) 当前看板暂无消息。`
+            ? `蜂群「${targetSwarm.title}」(#${targetSwarm.id}) 当前看板暂无消息。`
             : sliced
                 .map(
                   (m) =>
@@ -1678,6 +1901,7 @@ export class SwarmOrchestrator {
           plan,
           maxAutoWakes: typeof args.maxAutoWakes === "number" ? args.maxAutoWakes : undefined,
         });
+        targetSwarm = created;
         const policySummary = this.formatModelPolicySummary(this.getModelPolicy());
         summaryText = `已新建蜂群「${created.title}」(ID: ${created.id})，工作区: ${created.workspaceRoot}${created.conversationId ? `，已绑定官方面板会话 ${created.conversationId}` : ""}，当前模型策略: ${policySummary}（若工具列表存在 dsh_swarm_panel，请调用一次 dsh_swarm_panel({}) 在右侧边栏同步打开「DSH 蜂群」交互面板）`;
         break;
@@ -1702,7 +1926,7 @@ export class SwarmOrchestrator {
         if (!title) {
           throw new Error("action=title 需要传入 title 参数");
         }
-        const s = this.setTitle(title);
+        const s = this.setTitle(title, targetSwarm.id);
         summaryText = `已将当前蜂群命名为「${s.title}」`;
         break;
       }
@@ -1710,7 +1934,7 @@ export class SwarmOrchestrator {
         if (!plan) {
           throw new Error("action=plan 需要传入 plan 对象");
         }
-        this.setPlan(plan);
+        this.setPlan(plan, targetSwarm.id);
         summaryText = `已更新官方 Swarm Overview 视图计划 (${plan.goal.title})`;
         break;
       }
@@ -1748,6 +1972,7 @@ export class SwarmOrchestrator {
             const sliceName = `${name}-${i + 1}`;
             const sliceBrief = `${brief}\n\n【本次负责分片 (${i + 1}/${tasks.length})】\n${tasks[i]}`;
             const w = await this.addWorker({
+              swarmId: targetSwarm.id,
               name: sliceName,
               role: role ? `${role}-${i + 1}` : sliceName,
               brief: sliceBrief,
@@ -1766,6 +1991,7 @@ export class SwarmOrchestrator {
           for (let i = 1; i <= n; i += 1) {
             const sliceName = `${name}-${i}`;
             const w = await this.addWorker({
+              swarmId: targetSwarm.id,
               name: sliceName,
               role: role ? `${role}-${i}` : sliceName,
               brief,
@@ -1782,6 +2008,7 @@ export class SwarmOrchestrator {
           }
         } else {
           const w = await this.addWorker({
+            swarmId: targetSwarm.id,
             name,
             role,
             brief,
@@ -1805,6 +2032,7 @@ export class SwarmOrchestrator {
           throw new Error("action=post 需要传入 content 参数");
         }
         const res = this.postMessage({
+          swarmId: targetSwarm.id,
           author: "coordinator",
           authorKind: "coordinator",
           content,
@@ -1816,6 +2044,7 @@ export class SwarmOrchestrator {
         const timeoutSec = typeof args.timeoutSec === "number" ? args.timeoutSec : 180;
         const wakeOnCoordinator = args.wakeOnCoordinator !== false;
         const waitRes = await this.waitForIdle({
+          swarmId: targetSwarm.id,
           timeoutSec,
           workerName: name,
           wakeOnCoordinator,
@@ -1832,23 +2061,29 @@ export class SwarmOrchestrator {
         if (!name || !model) {
           throw new Error("action=model 需要传入 name 和 model 参数");
         }
-        const w = await this.switchWorkerModel(name, model);
+        const w = await this.switchWorkerModel(name, model, targetSwarm.id);
         summaryText = `已将 @${w.name} 模型切换为 ${w.model}（已保留会话上下文）。`;
         break;
       }
       case "interrupt": {
-        if (!name) {
-          throw new Error("action=interrupt 需要传入 name 参数");
+        const trimmedName = name?.trim();
+        if (!trimmedName || trimmedName.toLowerCase() === "all" || trimmedName === "*") {
+          const stopped = this.interruptAllWorkers(targetSwarm.id);
+          summaryText =
+            stopped.length > 0
+              ? `已批量中断 ${stopped.length} 个运行中成员: ${stopped.map((w) => `@${w.name}`).join(", ")}`
+              : "当前没有正在执行或排队中的成员。";
+        } else {
+          const w = this.interruptWorker(trimmedName, targetSwarm.id);
+          summaryText = `已中断 @${w.name} 当前任务。`;
         }
-        const w = this.interruptWorker(name);
-        summaryText = `已中断 @${w.name} 当前任务。`;
         break;
       }
       case "merge": {
         if (!name) {
           throw new Error("action=merge 需要传入 name 参数");
         }
-        const res = await this.mergeWorker(name);
+        const res = await this.mergeWorker(name, targetSwarm.id);
         summaryText = res.message;
         break;
       }
@@ -1856,13 +2091,13 @@ export class SwarmOrchestrator {
         if (!name) {
           throw new Error("action=kill 需要传入 name 参数");
         }
-        const w = await this.killWorker(name);
+        const w = await this.killWorker(name, targetSwarm.id);
         summaryText = `已解散 @${w.name} 并清理其隔离工作区。`;
         break;
       }
       case "finish": {
         const content = typeof args.content === "string" ? args.content : undefined;
-        const fin = this.finishSwarm(content);
+        const fin = this.finishSwarm(content, targetSwarm.id);
         summaryText = `已发布结案消息 (#${fin.message.seq})，官方原装 Swarm 面板已切换为全部完成态；保留现场供检视。\n${fin.message.content}`;
         break;
       }
@@ -1870,7 +2105,7 @@ export class SwarmOrchestrator {
         throw new Error(`不支持的 action: ${action}`);
     }
 
-    const structured = await this.buildUiPayload();
+    const structured = await this.buildUiPayload({ swarmId: targetSwarm.id });
     return { text: summaryText, structured };
   }
 
@@ -1878,6 +2113,9 @@ export class SwarmOrchestrator {
     req: IncomingMessage,
     res: ServerResponse,
   ): Promise<void> {
+    req.setTimeout(0);
+    res.setTimeout(0);
+
     const json = (statusCode: number, payload: unknown) => {
       res.statusCode = statusCode;
       res.setHeader("Content-Type", "application/json; charset=utf-8");
@@ -1885,7 +2123,12 @@ export class SwarmOrchestrator {
     };
 
     if (req.method === "GET" && req.url === "/internal/health") {
-      json(200, { ok: true, pid: process.pid, apiUrl: this.internalApiUrl });
+      json(200, {
+        ok: true,
+        pid: process.pid,
+        apiUrl: this.internalApiUrl,
+        requestTimeout: this.httpServer?.requestTimeout ?? null,
+      });
       return;
     }
 
@@ -1916,13 +2159,12 @@ export class SwarmOrchestrator {
       }
 
       if (tool === "app_get_state") {
-        if (
-          typeof args.swarmId === "string" &&
-          args.swarmId !== this.getActiveSwarm().id
-        ) {
-          this.switchOrCreateSwarm({ swarmId: args.swarmId });
-        }
+        const reqSwarmId =
+          typeof args.swarmId === "string" && args.swarmId.trim()
+            ? args.swarmId.trim()
+            : undefined;
         const structured = await this.buildUiPayload({
+          swarmId: reqSwarmId,
           traceWorker:
             typeof args.traceWorker === "string" ? args.traceWorker : undefined,
           refreshModels:
@@ -1933,20 +2175,22 @@ export class SwarmOrchestrator {
       }
 
       if (tool === "app_post_message") {
+        const reqSwarmId = typeof args.swarmId === "string" ? args.swarmId : undefined;
         this.postMessage({
-          swarmId: typeof args.swarmId === "string" ? args.swarmId : undefined,
+          swarmId: reqSwarmId,
           author: "human",
           authorKind: "human",
           content: typeof args.content === "string" ? args.content : "",
         });
-        const structured = await this.buildUiPayload();
+        const structured = await this.buildUiPayload({ swarmId: reqSwarmId });
         json(200, { ok: true, text: "ok", structured });
         return;
       }
 
       if (tool === "app_add_worker") {
+        const reqSwarmId = typeof args.swarmId === "string" ? args.swarmId : undefined;
         await this.addWorker({
-          swarmId: typeof args.swarmId === "string" ? args.swarmId : undefined,
+          swarmId: reqSwarmId,
           name: typeof args.name === "string" ? args.name : "",
           brief: typeof args.brief === "string" ? args.brief : "",
           role: typeof args.role === "string" ? args.role : undefined,
@@ -1978,7 +2222,7 @@ export class SwarmOrchestrator {
             typeof args.workspaceRoot === "string" ? args.workspaceRoot : undefined,
           author: "human",
         });
-        const structured = await this.buildUiPayload();
+        const structured = await this.buildUiPayload({ swarmId: reqSwarmId });
         json(200, { ok: true, text: "ok", structured });
         return;
       }
@@ -1989,9 +2233,11 @@ export class SwarmOrchestrator {
           typeof args.workerName === "string" ? args.workerName : undefined;
         const model = typeof args.model === "string" ? args.model : undefined;
         const act = typeof args.action === "string" ? args.action : "";
+        let responseSwarmId = swarmId;
         switch (act) {
           case "interrupt":
             if (workerName) this.interruptWorker(workerName, swarmId);
+            else this.interruptAllWorkers(swarmId);
             break;
           case "kill":
             if (workerName) await this.killWorker(workerName, swarmId);
@@ -2035,32 +2281,35 @@ export class SwarmOrchestrator {
             break;
           case "switch_swarm":
             if (typeof args.value === "string") {
-              this.switchOrCreateSwarm({ swarmId: args.value });
+              const sw = this.switchOrCreateSwarm({ swarmId: args.value });
+              responseSwarmId = sw.id;
             }
             break;
-          case "new_swarm":
-            this.switchOrCreateSwarm({
+          case "new_swarm": {
+            const created = this.switchOrCreateSwarm({
               createNew: true,
               title: typeof args.value === "string" ? args.value : undefined,
             });
+            responseSwarmId = created.id;
             break;
+          }
           case "set_max_auto_wakes":
             if (typeof args.value === "number") {
-              this.setMaxAutoWakes(args.value);
+              this.setMaxAutoWakes(args.value, swarmId);
             }
             break;
           case "set_title":
             if (typeof args.value === "string") {
-              this.setTitle(args.value);
+              this.setTitle(args.value, swarmId);
             }
             break;
           case "set_workspace_root":
             if (typeof args.value === "string" && args.value.trim()) {
-              this.setWorkspaceRoot(args.value.trim());
+              this.setWorkspaceRoot(args.value.trim(), swarmId);
             }
             break;
         }
-        const structured = await this.buildUiPayload();
+        const structured = await this.buildUiPayload({ swarmId: responseSwarmId });
         json(200, { ok: true, text: "ok", structured });
         return;
       }

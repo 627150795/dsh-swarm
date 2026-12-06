@@ -40,7 +40,7 @@ function parseInputArgs(argv: string[]): Record<string, unknown> {
       if (val !== undefined) i += 1;
     }
     if (val === undefined) continue;
-    if (key === "n" || key === "timeoutSec" || key === "maxAutoWakes") {
+    if (key === "n" || key === "timeoutSec" || key === "maxAutoWakes" || key === "limit") {
       out[key] = Number(val);
     } else if (key === "overridePolicy" || key === "wakeOnCoordinator") {
       out[key] = val === "true";

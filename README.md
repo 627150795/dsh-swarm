@@ -16,18 +16,18 @@
 2. **官方原装 `Swarm` 面板 + 自研 `DSH 蜂群` 双面板协同**
    - 新建蜂群直接调用 `dsh_swarm_panel(action="new")` 一步触发右侧打开交互面板，同时零侵入向 `.system_generated/swarm/` 写入镜像，点亮 Antigravity 官方 `Swarm` 面板的 **Overview、Board、Members、Graph**，并自动补齐动态新增成员的 `plan.json`。
    - **点击小蜜蜂直达 1 对 1 专属抽屉**：在「蜂群成员」卡片或「共享看板」作者名上点击任意成员，立刻弹出专属对话抽屉（1 对 1 自动 `@` 零 Token 对话、实时 Trace、在线切换模型、中断/合并/解散）。
-3. **Git Worktree 安全隔离与一键合并**
-   - 支持 `inherit`（共享工作区，适合审查/只读）、`share`（携带未提交改动隔离）、`branch`（从 `HEAD` 拉取独立干净分支并行写码）三种模式，收敛后自动合并回主工作区。
+3. **Git Worktree 安全隔离与三路幂等合并**
+   - 支持 `inherit`（共享工作区，适合审查/只读）、`share`（携带未提交改动隔离）、`branch`（从 `HEAD` 拉取独立干净分支并行写码）三种模式，收敛后自动合并回主工作区；支持 `git apply --3way` 三路合并与重复合并幂等跳过，冲突时给出清晰中文定位提示。
 4. **持久化的「自动 / 按角色自定义」模型策略**
    - **自动模式**：由主 Agent 根据子任务性质自动挑最合适的 `dsh` 模型。
    - **自定义模式**：按 `architect` / `coder` / `reviewer` / `tester` / `researcher` / `default` 六个角色槽位绑定固定模型（单个角色仍可设回 `auto`），持久化落盘并自动校验生效。
 5. **全 Provider 通用适配与能力透明化（WorkBuddy / 官方 API / 第三方反代）**
    - 自动继承 `dsh-connect-workbuddy` 双区账号池并共享 `$DSH_HOME` 实时冷却状态（限频或额度耗尽自动切号），同时扫描继承其他同名第三方 provider 插件配置；非 WorkBuddy 场景自动开启 `credentials` 读取本地 API Key，并支持直接手填 `provider/model`。
    - **能力明牌与蜂群级临时覆写**：成员卡片、抽屉与 `models` 列表直接显示生效的推理强度、识图状态与上下文预算；支持单成员临时覆写识图开关与推理强度（仅作用于当前蜂群临时 `--patch`，绝不修改桌面端配置）。
-6. **异步休眠等待、上下文 `fork` 与卡死看门狗**
-   - **异步 `@coordinator` 秒级唤醒**：支持后台挂起长达 3600 秒的异步等待，主对话真正休眠（0 Token），一旦全员收敛或有成员在看板 `@coordinator` 即刻唤醒。
-   - **`fork` 上下文克隆与规范继承**：支持 `fork: "coordinator" | "<worker>"` 自动抽取当前会话或队友进度，并自动探测注入工作区 `AGENTS.md` / `CLAUDE.md` 与 `contextFiles`。
-   - **零 Token 卡死看门狗 & 验收截图镜像**：后台每 30 秒巡检静默超时的 Worker 自动告警叫醒总控；支持 `Screenshot: <路径> | <说明>` 同步至官方目录并在双面板点击预览；结案自动补全 `[done]` 并保持重启/中断后双面板状态严格一致。
+6. **多会话防串台、长 `wait` 零超时与看门狗 v2 巡检**
+   - **多会话并发隔离与粘性**：按 `conversationId` / `swarmId` 精准路由，多窗口并发不串台；同一会话内结案后的二次返工仍可直接通过 `@成员` 唤醒原班 Worker 续接上下文。
+   - **长连接零超时 & 进程树强杀**：服务端彻底关闭默认 300s `requestTimeout` 杜绝 `ECONNRESET`；支持不传 `name`（或 `name="all"`）批量中断并强杀整棵子孙进程树（Windows 下零僵尸残留）。
+   - **异步 `@coordinator` 秒级唤醒 & 看门狗 v2**：支持最长 3600s 后台挂起等待（0 Token）；Worker 报错、互`@`熔断、进程静默或全员空闲未结案（逻辑卡死）均会自动 `@coordinator` 唤醒总控（`finish` 结案后自动静默）；支持 `fork` 上下文继承、`AGENTS.md`/`CLAUDE.md` 自动探测与 `Screenshot:` 双面板镜像预览。
 
 ---
 
@@ -151,6 +151,9 @@ node dist/cli.mjs models
 node dist/cli.mjs policy --policyMode custom --roleModels '{"coder":"deepseek-v4-pro","reviewer":"glm-5.4"}'
 node dist/cli.mjs policy --policyMode auto
 
+# 运行全自动八大边界压测（使用独立隔离临时目录，不调用真实付费模型）
+node scripts/verify-boundaries.mjs
+
 # 运行端到端冒烟验证（会真实调用本机 dsh 模型）
 node scripts/verify-e2e.mjs
 ```
@@ -166,6 +169,8 @@ node scripts/verify-e2e.mjs
 | `DSH_SWARM_ROOT` | 手动覆盖插件根目录 | 自动识别（穿透软链接/目录联接） |
 | `DSH_SWARM_DATA_DIR` | 自定义运行状态、Worktree 与策略存储目录 | `<PLUGIN_ROOT>/data` |
 | `DSH_SWARM_STALL_TIMEOUT_SEC` | 后台看门狗判定静默卡顿的超时秒数 | `300` |
+| `DSH_SWARM_LOGICAL_STALL_SEC` | 后台看门狗判定全员空闲逻辑卡死的秒数 | `180` |
+| `DSH_SWARM_WATCHDOG_INTERVAL_SEC` | 看门狗巡检间隔秒数 | `30` |
 | `DSH_SWARM_VERIFY_REPO` | 指定 `verify-e2e.mjs` 临时测试仓库路径 | 系统临时目录下的 `dsh-swarm-verify` |
 
 ---

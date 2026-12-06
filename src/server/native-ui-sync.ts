@@ -251,6 +251,7 @@ export function syncNativeSwarmView(
       )
       .join("\n");
     writeFileSync(boardPath, allLines ? `${allLines}\n` : "", "utf8");
+    swarm.lastSyncedBoardSeq = headSeq;
     return;
   }
 
@@ -371,5 +372,15 @@ export function emitNativeWorkerError(
     type: "ERROR_MESSAGE",
     status: "ERROR",
     error: errMsg.slice(0, 240),
+  });
+  // 紧跟写入待命/结束帧，防止出错成员在官方 Swarm 面板永久卡在 Working 状态
+  appendTranscriptRecord(worker, swarm.id, {
+    type: "PLANNER_RESPONSE",
+    status: "DONE",
+    tool_calls: [{ name: "swarm_wait", args: {} }],
+  });
+  appendTranscriptRecord(worker, swarm.id, {
+    type: "GENERIC",
+    status: "DONE",
   });
 }

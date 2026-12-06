@@ -81,10 +81,14 @@ const DSH_SWARM_INPUT_SHAPE = {
     ])
     .optional()
     .describe("要执行的蜂群操作，默认 status"),
+  swarmId: z
+    .string()
+    .optional()
+    .describe("可选：显式指定目标蜂群 ID；多会话并发时建议与 conversationId 配合传入以避免串台"),
   conversationId: z
     .string()
     .optional()
-    .describe("传入当前对话的 Conversation ID（即可将蜂群实时镜像到反重力官方原装 Swarm 面板）"),
+    .describe("传入当前对话的 Conversation ID（可将蜂群实时镜像到官方 Swarm 面板，并作为多会话隔离路由键）"),
   plan: PLAN_SCHEMA,
   title: z.string().optional().describe("蜂群标题（用于 new 或 title）"),
   workspaceRoot: z
@@ -94,7 +98,7 @@ const DSH_SWARM_INPUT_SHAPE = {
   name: z
     .string()
     .optional()
-    .describe("Worker 名称（小写字母/数字/-/_，1-24位）"),
+    .describe("Worker 名称（小写字母/数字/-/_，1-24位）；action=interrupt 时省略或传 all 可批量中断全部运行中成员"),
   role: z.string().optional().describe("Worker 角色中文描述"),
   brief: z.string().optional().describe("给 Worker 的任务简报与完成标准"),
   model: z
@@ -274,7 +278,7 @@ async function main(): Promise<void> {
       title: "DSH 蜂群",
       description: [
         "调度本机 DeepSeek Harness (dsh) 多模型蜂群在后台去中心化协作（Worker 间 @mention 互评不消耗 Gemini Token）。",
-        "新建蜂群（action=\"new\"）请优先直接调用 dsh_swarm_panel({ action: \"new\", conversationId, ... }) 一步完成建群并自动在右侧弹出「DSH 蜂群」面板；后续 add、post、wait、model、interrupt、merge、finish、policy、kill 等操作调用本工具即可。",
+        "新建蜂群（action=\"new\"）请优先直接调用 dsh_swarm_panel({ action: \"new\", conversationId, ... }) 一步完成建群并自动在右侧弹出「DSH 蜂群」面板；多会话并发时后续 add/post/wait/interrupt/merge/finish 建议继续传入 conversationId 或 swarmId 防串台；只要本会话已启动过蜂群，用户后续所有修改与返工均应通过 action=\"post\" @原班成员继续推进，勿由主控直接代改。",
       ].join("\n"),
       inputSchema: DSH_SWARM_INPUT_SHAPE,
     },

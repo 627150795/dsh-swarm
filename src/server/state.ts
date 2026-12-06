@@ -117,7 +117,6 @@ export function saveSwarmState(state: SwarmState): void {
   ensureDirs();
   state.updatedAt = Date.now();
   atomicWriteJson(getSwarmFilePath(state.id), state);
-  atomicWriteJson(ACTIVE_POINTER_PATH, { activeSwarmId: state.id });
 }
 
 export function loadSwarmState(swarmId: string): SwarmState | null {
@@ -170,6 +169,7 @@ export function listSwarmSummaries(): SwarmSummary[] {
         id: parsed.id,
         title: parsed.title,
         workspaceRoot: parsed.workspaceRoot,
+        conversationId: parsed.conversationId,
         workerCount: workers.length,
         workingCount: workers.filter((w) => w.status === "working").length,
         messageCount: parsed.messages?.length ?? 0,

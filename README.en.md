@@ -16,18 +16,18 @@ A heterogeneous multi-model Swarm MCP plugin and interactive MCP App side-panel 
 2. **Dual-Panel Sync: Native `Swarm` Panel + Interactive `DSH Swarm` Panel**
    - Creating a swarm directly via `dsh_swarm_panel(action="new")` opens the side-panel in one step while mirroring swarm members, board messages, plan threads (auto-completing dynamically added workers), and worker transcripts into Antigravity's native **Overview, Board, Members, and Graph** views.
    - **Click-to-Chat 1-on-1 Worker Drawer**: Click any worker card on **Roster** or any worker author on **Board** to open a lightweight 1-on-1 drawer for automatic `@worker` 0-token messaging, live traces, inline model switching, and interrupt/merge/kill controls.
-3. **Git Worktree Isolation & One-Click Merge**
-   - Supports `inherit` (shared working directory for read-only reviewers), `share` (copies uncommitted changes into an isolated worktree), and `branch` (clean branch from `HEAD` for parallel coding/testing), then merges validated changes back cleanly.
+3. **Git Worktree Isolation & Idempotent 3-Way Merge**
+   - Supports `inherit` (shared directory for reviewers), `share` (copies uncommitted changes into an isolated worktree), and `branch` (clean branch from `HEAD`), with `--3way` fallback, idempotent re-merge protection, and clear Chinese conflict diagnostics.
 4. **Persistent Auto / Custom Per-Role Model Policy**
    - **Auto mode**: The coordinator picks the best `dsh` model for each subtask automatically.
    - **Custom mode**: Pin fixed models per role (`architect`, `coder`, `reviewer`, `tester`, `researcher`, `default`) or leave individual roles on `auto`. Saved persistently and enforced on every `add`.
 5. **Universal Provider Adaptation & Explicit Capabilities (WorkBuddy / Official API / Proxies)**
    - Automatically inherits `dsh-connect-workbuddy` account-pool failover and other third-party provider plugin configs from `desktop/cordis.patch.yml`, enables `credentials` for official API keys, and supports custom `provider/model` identifiers directly.
    - **Capability Badges & Swarm-Level Overrides**: Clearly displays effective thinking effort, vision/image support, and context budget on worker cards and drawers, with temporary swarm-scoped overrides (`imageOverride`, `thinkingEffort`) written only to per-worker `--patch` files without touching your desktop config.
-6. **Async Coordinator Wake, `fork` Context, Watchdog & Screenshot Mirroring**
-   - **Async Wait & Instant `@coordinator` Wake**: Supports background waits up to 3600s so the coordinator can sleep at 0 tokens and wake immediately when any worker posts `@coordinator`.
-   - **Context Forking & Rule Inheritance**: Supports `fork: "coordinator" | "<worker>"` and `contextFiles`, plus automatic `AGENTS.md` / `CLAUDE.md` discovery.
-   - **Zero-Token Watchdog, Screenshot Timeline & Clean `[done]` Fallback**: Polls every 30s to alert `@coordinator` on stalled processes, mirrors `Screenshot: <path> | <caption>` posts to `brain/` with dual-panel click-to-preview, and keeps native/custom states synchronized across restarts and `finish`.
+6. **Multi-Session Isolation, Zero-Timeout `wait`, Process-Tree Interrupt & Watchdog v2**
+   - **Session Isolation & Continuity**: Routes commands strictly by `conversationId` / `swarmId` so concurrent Antigravity chats never collide; post-`finish` follow-up edits re-wake existing workers directly via `@worker` instead of bypassing the swarm.
+   - **Zero-Timeout HTTP & Clean Process-Tree Kill**: Disables Node's 300s `requestTimeout` on the daemon server to eliminate `ECONNRESET` during long waits; `interrupt` supports batch mode (omitting `name` or `name="all"`) and kills entire child/grandchild process trees cleanly on Windows and POSIX.
+   - **Watchdog v2, Worker Faults & Context Forking**: Automatically wakes `@coordinator` on worker errors, auto-wake circuit breaks, process stalls, and logical stalls (dormant after `finish`); supports `fork: "coordinator" | "<worker>"`, `AGENTS.md`/`CLAUDE.md` discovery, and `Screenshot:` mirroring.
 
 ---
 
@@ -147,6 +147,9 @@ node dist/cli.mjs models
 node dist/cli.mjs policy --policyMode custom --roleModels '{"coder":"deepseek-v4-pro","reviewer":"glm-5.4"}'
 node dist/cli.mjs policy --policyMode auto
 
+# Run isolated 8-boundary regression suite (no real model calls required)
+node scripts/verify-boundaries.mjs
+
 # Run full MCP + Worktree + @mention end-to-end verification (calls real dsh models)
 node scripts/verify-e2e.mjs
 ```
@@ -162,6 +165,8 @@ node scripts/verify-e2e.mjs
 | `DSH_SWARM_ROOT` | Override plugin root directory | Auto-resolved (follows junctions/symlinks) |
 | `DSH_SWARM_DATA_DIR` | Override runtime state, worktrees, and policy directory | `<PLUGIN_ROOT>/data` |
 | `DSH_SWARM_STALL_TIMEOUT_SEC` | Watchdog silent-stall alert threshold in seconds | `300` |
+| `DSH_SWARM_LOGICAL_STALL_SEC` | Watchdog logical-stall alert threshold in seconds | `180` |
+| `DSH_SWARM_WATCHDOG_INTERVAL_SEC` | Watchdog polling interval in seconds | `30` |
 | `DSH_SWARM_VERIFY_REPO` | Temporary Git repo path for `scripts/verify-e2e.mjs` | `<os.tmpdir()>/dsh-swarm-verify` |
 
 ---
