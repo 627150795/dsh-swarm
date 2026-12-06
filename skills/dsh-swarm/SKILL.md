@@ -25,11 +25,15 @@ description: >-
      `node "<PLUGIN_ROOT>/dist/cli.mjs" status --conversationId "<CONV_ID>"`
      或 `@' ...JSON... '@ | node "<PLUGIN_ROOT>/dist/cli.mjs" -`（两者连接同一后台守护进程，状态与官方 UI 100% 互通）。
    - 需要一次性终止全部运行中成员时，可直接调用 `dsh_swarm(action="interrupt", conversationId=...)`（省略 `name` 或传 `name="all"`），系统会自动强杀整棵子孙进程树不留僵尸进程。
-5. **异步休眠等待 & 上下文继承（还原官方 `swarm_wait` + `fork` 体验）**：
+5. **异步休眠等待 & 静默调度（还原官方 `swarm_wait` + `fork` 体验）**：
    - **上下文继承与项目规范**：`add` 支持传 `fork: "coordinator"`（自动从当前 Antigravity 会话抽取最新诉求与已定决策）或 `fork: "<worker>"`（交接队友进度），同时系统会自动探测注入工作区的 `AGENTS.md` / `CLAUDE.md`（也可通过 `contextFiles` 追加参考文档）。
-   - **异步后台等待（强烈推荐用于多阶段/长耗时任务）**：一次性 `add` 所有异构 Worker（显式传 `workspaceRoot` 和 `conversationId`）后，不要阻塞轮询 `status`；请直接通过 `run_command`（`WaitMsBeforeAsync: 500`，`NotificationTimeoutSeconds: 1800`）在后台挂起：
-     `node "<PLUGIN_ROOT>/dist/cli.mjs" wait --conversationId "<CONV_ID>" --timeoutSec 1800`
-     随后**立刻停止调用工具结束本回合进入休眠（0 Token，用户随时可插话）**；一旦全员收敛、有成员 `@coordinator` 求助、Worker 执行异常/达到互`@`上限熔断、或后台看门狗发现进程静默/逻辑卡死发出告警，系统都会自动唤醒主控！（短小快任务也可直接调用一次 `dsh_swarm(action="wait", conversationId=..., timeoutSec=300)`）。
+   - **异步后台等待（强烈推荐用于多阶段/长耗时任务）**：一次性 `add` 所有异构 Worker（显式传 `workspaceRoot` 和 `conversationId`）后，直接通过 `run_command`（`WaitMsBeforeAsync: 500`，`NotificationTimeoutSeconds: 3600`）在后台挂起：
+     `node "<PLUGIN_ROOT>/dist/cli.mjs" wait --conversationId "<CONV_ID>" --timeoutSec 3600`
+     随后**立刻停止调用工具结束本回合进入休眠（0 Token，用户随时可插话）**；一旦全员收敛、有成员 `@coordinator` 求助、Worker 执行异常/达到互`@`上限熔断、或后台看门狗发出告警，系统都会自动唤醒主控！（短小快任务也可直接调用一次 `dsh_swarm(action="wait", conversationId=..., timeoutSec=300)`）。
+   - **静默调度与最小主控开销**：
+     - 挂起后台 `wait` 进入休眠后，**严禁主动轮询 `status` / `board` 或使用 `Get-Process` 等命令盯梢**，也**不要在主会话里向用户发送流水账式阶段进度播报**（用户直接通过右侧原装 `Swarm` 面板或「DSH 蜂群」面板查看实时进度）。
+     - 前期代码/文件摸底、批量探查、长脚本验证等重活优先交由工蜂完成，主控仅保留顶层拆解、阻塞拍板与最终结案验收职责。
+     - 仅在发生需要用户拍板的阻塞、全局异常/额度耗尽、或任务彻底完成时才向用户汇报。
 6. **前端/视觉任务截图回传**：涉及 UI/页面/视觉产出的任务，可在 Worker `brief` 中指示其在验收截图后于 `board_post` 单独一行写 `Screenshot: <图片路径> | <简短说明>`，系统会自动把图片镜像至官方目录并在双面板提供预览。
 7. **收尾合并与结案**：`share` / `branch` 模式下的成果在全员 `waiting` 后通过 `merge` 合并回主工作区；全部合并与验收通过后，调用 `action="finish"`（可传 `content` 摘要）向看板发布 `[done]` 结案帖，即可让官方原装 `Swarm` 面板的 `Running` 卡片清零、全部任务标记为 `✓ Done` 并保留完整复盘现场（无需调用 `kill`）。
 8. **尊重用户模型分配策略**：插件支持全局「模型策略」（`action="policy"`，或在「DSH 蜂群」交互面板的「模型策略」标签页切换）：

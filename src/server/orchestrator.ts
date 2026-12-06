@@ -132,6 +132,7 @@ export class SwarmOrchestrator {
   private workerStallAlertCount = new Map<string, number>();
   private workerLastStallAlertAt = new Map<string, number>();
   private swarmLogicalStallAlertedSeq = new Map<string, number>();
+  private swarmLastErrorAlertAt = new Map<string, number>();
   private watchdogTimer: NodeJS.Timeout | null = null;
   private idleWaiters = new Set<() => void>();
   private defaultWorkspaceRoot: string;
@@ -207,7 +208,7 @@ export class SwarmOrchestrator {
 
   private startWatchdog(): void {
     if (this.watchdogTimer) return;
-    const stallSec = Math.max(1, Number(process.env.DSH_SWARM_STALL_TIMEOUT_SEC || 300));
+    const stallSec = Math.max(1, Number(process.env.DSH_SWARM_STALL_TIMEOUT_SEC || 900));
     const stallMs = stallSec * 1000;
     const intervalMs = Math.max(
       250,
@@ -1295,7 +1296,8 @@ export class SwarmOrchestrator {
     const personaParts = [
       `你是 Antigravity DSH 蜂群「${swarm.title}」中的专业成员 @${worker.name}（角色：${worker.role}）。`,
       `当前工作目录：${worker.workspaceDir}。`,
-      "团队共享看板通过 MCP 工具 mcp__swarm__* 访问：board_read 读取历史、board_post 发帖（正文写 @成员名 或 @all 可直接唤醒队友，遇到阻塞需要总控决策时写 @coordinator 即可立即叫醒总控）、team_status 查看全员状态、spawn_helper 招募助手。",
+      "团队共享看板通过 MCP 工具 mcp__swarm__* 访问：board_read 读取历史、board_post 发帖（正文写 @成员名 或 @all 可直接唤醒队友）、team_status 查看全员状态、spawn_helper 招募助手。",
+      "【严禁无故 @coordinator】正常的阶段性进度汇报与队友交接直接发看板即可（用户会在 Swarm 面板实时查看），严禁写 @coordinator 打扰沉睡中的总控；只有在真正卡死需要总控拍板、或整项任务全部完工等待最终验收时，才允许在看板中写 @coordinator。",
       "若任务涉及前端/UI/视觉产出且生成了验收截图，可在 board_post 单独一行写 `Screenshot: <图片路径> | <简短变化说明>`，系统会自动同步到官方 Overview 与面板预览。",
       "务必在完成阶段性工作或最终结论后调用 mcp__swarm__board_post，不要只把关键交付写在普通输出里；当所有工作彻底完结且无需他人接力时，最终帖建议以 `[done] ` 开头并避免无关 `@` 队友。",
     ];
@@ -1443,6 +1445,32 @@ export class SwarmOrchestrator {
     clampTrace(worker.liveTrace);
   }
 
+  private buildErrorAlertContent(
+    swarmId: string,
+    workerName: string,
+    detail: string,
+  ): { content: string; shouldWakeCoordinator: boolean } {
+    const rawDebounce = process.env.DSH_SWARM_ERROR_ALERT_DEBOUNCE_SEC;
+    const debounceSec =
+      rawDebounce !== undefined && rawDebounce.trim() !== ""
+        ? Math.max(0, Number(rawDebounce) || 0)
+        : 15;
+    const debounceMs = debounceSec * 1000;
+    const now = Date.now();
+    const lastAt = this.swarmLastErrorAlertAt.get(swarmId) ?? 0;
+    if (debounceMs > 0 && now - lastAt < debounceMs) {
+      return {
+        content: `[执行异常] 成员 @${workerName} ${detail}（${debounceSec}s 内已有异常通知主控，本条静默记录）`,
+        shouldWakeCoordinator: false,
+      };
+    }
+    this.swarmLastErrorAlertAt.set(swarmId, now);
+    return {
+      content: `[执行异常] @coordinator 成员 @${workerName} ${detail}`,
+      shouldWakeCoordinator: true,
+    };
+  }
+
   private triggerWorkerRun(
     swarm: SwarmState,
     worker: WorkerState,
@@ -1475,11 +1503,16 @@ export class SwarmOrchestrator {
       worker.updatedAt = Date.now();
       this.pushTrace(worker, "error", "子进程启动失败", worker.lastError);
       emitNativeWorkerError(swarm, worker, worker.lastError);
+      const alert = this.buildErrorAlertContent(
+        swarm.id,
+        worker.name,
+        `子进程启动失败：${worker.lastError}`,
+      );
       this.appendMessage(swarm, {
         author: worker.name,
         authorKind: "worker",
         authorModel: worker.model,
-        content: `[执行异常] @coordinator 成员 @${worker.name} 子进程启动失败：${worker.lastError}`,
+        content: alert.content,
         autoWake: false,
       });
       syncNativeSwarmView(swarm);
@@ -1678,11 +1711,16 @@ export class SwarmOrchestrator {
       worker.lastError = errMsg;
       worker.currentActivity = `出错: ${errMsg.slice(0, 80)}`;
       emitNativeWorkerError(swarm, worker, errMsg);
+      const alert = this.buildErrorAlertContent(
+        swarm.id,
+        worker.name,
+        `执行失败：${errMsg}（请检查追踪日志、切换模型或重试）`,
+      );
       this.appendMessage(swarm, {
         author: worker.name,
         authorKind: "worker",
         authorModel: worker.model,
-        content: `[执行异常] @coordinator 成员 @${worker.name} 执行失败：${errMsg}（请检查追踪日志、切换模型或重试）`,
+        content: alert.content,
         autoWake: false,
       });
     }

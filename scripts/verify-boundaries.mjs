@@ -561,6 +561,33 @@ async function main() {
     const errWakeElapsed = Date.now() - tErrStart;
     assert.ok(errWakeElapsed < 3500, `崩溃唤醒应早于伴随任务 5s 完成，实际耗时 ${errWakeElapsed}ms`);
     assert.match(waitErrOut.stdout, /\[执行异常\] @coordinator 成员 @crasher/);
+
+    // 5C: 在 15s 去抖窗口内再添加第二个立即崩溃成员 crasher2，验证只静默记入看板而不重复带 @coordinator
+    await runCli(testEnv, {
+      action: "add",
+      conversationId: convFork,
+      name: "crasher2",
+      brief: "[TEST_ERROR]",
+      workspaceRoot: envPaths.repoDir,
+    });
+    let crasher2ErrorSeen = false;
+    for (let i = 0; i < 25; i++) {
+      const st = await runCli(testEnv, ["status", "--conversationId", convFork]);
+      if (/@crasher2\s+\[error\]/.test(st.stdout)) {
+        crasher2ErrorSeen = true;
+        break;
+      }
+      await sleep(150);
+    }
+    assert.ok(crasher2ErrorSeen, "@crasher2 应在 3.75s 内进入 error 状态");
+    const boardDebounce = await runCli(testEnv, ["board", "--conversationId", convFork, "--limit", "20"]);
+    const crasher2Line = boardDebounce.stdout
+      .split(/\r?\n/)
+      .find((line) => line.includes("成员 @crasher2"));
+    assert.ok(crasher2Line, "看板应记录 @crasher2 异常");
+    assert.match(crasher2Line, /静默记录/);
+    assert.ok(!crasher2Line.includes("@coordinator"), "15s 去抖窗口内第二条异常不应再带 @coordinator");
+
     await runCli(testEnv, ["interrupt", "--conversationId", convFork, "--name", "companion"]);
 
     // 查 crasher 原生 transcript.jsonl 确认包含 ERROR_MESSAGE 且以 GENERIC DONE 收尾不卡 Working

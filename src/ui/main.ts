@@ -17,6 +17,7 @@ interface ModelInfo {
   supportsImages?: boolean;
   imageEnabled?: boolean;
   defaultThinkingEffort?: string;
+  badges?: string[];
 }
 
 interface WorkspaceChange {
@@ -260,7 +261,11 @@ function resolveWorkerEffectiveCaps(
 function formatModelOptionLabel(m: ModelInfo, includeRawId = true): string {
   const rawId = m.modelId ?? m.id;
   const base = includeRawId ? `${m.name} (${rawId})` : m.name;
+  const badgeText = m.badges && m.badges.length > 0 ? ` [${m.badges.join(" / ")}]` : "";
   const tags: string[] = [];
+  if (typeof m.creditMultiplier === "number") {
+    tags.push(m.creditMultiplier === 0 ? "免费(0x)" : `${m.creditMultiplier}x`);
+  }
   if (m.imageEnabled) tags.push("识图");
   else if (m.supportsImages) tags.push("可识图");
   const ctx = m.contextBudget ?? m.contextWindow;
@@ -272,7 +277,52 @@ function formatModelOptionLabel(m: ModelInfo, includeRawId = true): string {
     );
   }
   if (m.defaultThinkingEffort) tags.push(m.defaultThinkingEffort);
-  return `${base}${m.enabled ? " ★" : ""}${tags.length > 0 ? ` · ${tags.join("/")}` : ""}`;
+  return `${base}${badgeText}${tags.length > 0 ? ` · ${tags.join("/")}` : ""}`;
+}
+
+function getProviderGroupMeta(provider: string): { order: number; label: string } {
+  if (provider === "workbuddy") {
+    return { order: 0, label: "── 国内版 (WorkBuddy CN) ──" };
+  }
+  if (provider === "workbuddy-global") {
+    return { order: 1, label: "── 国际版 (WorkBuddy Global) ──" };
+  }
+  return { order: 2, label: `── ${provider} ──` };
+}
+
+function renderGroupedModelOptions(
+  models: ModelInfo[],
+  options: {
+    isSelected: (m: ModelInfo) => boolean;
+    formatLabel?: (m: ModelInfo) => string;
+  },
+): string {
+  const groups = new Map<string, { order: number; label: string; items: ModelInfo[] }>();
+  for (const m of models) {
+    const key = m.provider || "other";
+    let group = groups.get(key);
+    if (!group) {
+      const meta = getProviderGroupMeta(key);
+      group = { order: meta.order, label: meta.label, items: [] };
+      groups.set(key, group);
+    }
+    group.items.push(m);
+  }
+  const sortedGroups = [...groups.values()].sort(
+    (a, b) => a.order - b.order || a.label.localeCompare(b.label),
+  );
+  const fmt = options.formatLabel ?? ((m: ModelInfo) => formatModelOptionLabel(m));
+  return sortedGroups
+    .map((g) => {
+      const opts = g.items
+        .map(
+          (m) =>
+            `<option value="${escapeHtml(m.id)}" ${options.isSelected(m) ? "selected" : ""}>${escapeHtml(fmt(m))}</option>`,
+        )
+        .join("");
+      return `<optgroup label="${escapeHtml(g.label)}">${opts}</optgroup>`;
+    })
+    .join("");
 }
 
 async function openFileUri(uri: string): Promise<void> {
@@ -376,12 +426,9 @@ function renderAll(data: UiPayload): void {
   if (addModelSel.options.length === 0 && data.catalog.models.length > 0) {
     addModelSel.innerHTML =
       '<option value="auto" selected>✨ 自动（遵循模型策略 / Agent 决定）</option>' +
-      data.catalog.models
-        .map(
-          (m) =>
-            `<option value="${escapeHtml(m.id)}">${escapeHtml(formatModelOptionLabel(m))}</option>`,
-        )
-        .join("");
+      renderGroupedModelOptions(data.catalog.models, {
+        isSelected: () => false,
+      });
   }
 
   // @ 快捷插入栏
@@ -468,13 +515,17 @@ function renderAll(data: UiPayload): void {
       rosterList.innerHTML = data.workers
         .map((w) => {
           const caps = resolveWorkerEffectiveCaps(w, data.catalog.models);
-          const modelOptions = data.catalog.models
-            .map((m) => {
-              const rawId = m.modelId ?? m.id;
-              const isSelected = rawId === w.model && m.provider === w.provider;
-              return `<option value="${escapeHtml(m.id)}" ${isSelected ? "selected" : ""}>${escapeHtml(formatModelOptionLabel(m))}</option>`;
-            })
-            .join("");
+          const matchedInCatalog = data.catalog.models.some(
+            (m) => (m.modelId ?? m.id) === w.model && m.provider === w.provider,
+          );
+          const customCardOption = matchedInCatalog
+            ? ""
+            : `<option value="${escapeHtml(`${w.provider}/${w.model}`)}" selected>${escapeHtml(w.provider)}/${escapeHtml(w.model)}</option>`;
+          const modelOptions =
+            customCardOption +
+            renderGroupedModelOptions(data.catalog.models, {
+              isSelected: (m) => (m.modelId ?? m.id) === w.model && m.provider === w.provider,
+            });
 
           const filesHtml =
             w.changes.length === 0
@@ -639,13 +690,9 @@ function renderWorkerDrawer(data: UiPayload): void {
       : `<option value="${escapeHtml(`${w.provider}/${w.model}`)}" selected>${escapeHtml(w.provider)}/${escapeHtml(w.model)}</option>`;
     modelSel.innerHTML =
       customOptionHtml +
-      data.catalog.models
-        .map((m) => {
-          const rawId = m.modelId ?? m.id;
-          const isSelected = rawId === w.model && m.provider === w.provider;
-          return `<option value="${escapeHtml(m.id)}" ${isSelected ? "selected" : ""}>${escapeHtml(formatModelOptionLabel(m))}</option>`;
-        })
-        .join("");
+      renderGroupedModelOptions(data.catalog.models, {
+        isSelected: (m) => (m.modelId ?? m.id) === w.model && m.provider === w.provider,
+      });
 
     const defaultImgOpt = imgSel.querySelector<HTMLOptionElement>('option[value="default"]');
     if (defaultImgOpt) {
@@ -808,15 +855,19 @@ function renderModelPolicy(data: UiPayload): void {
   const rolesList = el<HTMLDivElement>("policy-roles-list");
   rolesList.innerHTML = ROLE_PRESETS.map((preset) => {
     const selectedVal = policy.roles?.[preset.key] || "auto";
-    const modelOpts = data.catalog.models
-      .map((m) => {
+    const modelOpts = renderGroupedModelOptions(data.catalog.models, {
+      isSelected: (m) => selectedVal === m.id,
+      formatLabel: (m) => {
+        const badgeText = m.badges && m.badges.length > 0 ? ` [${m.badges.join(" / ")}]` : "";
         const mult =
-          m.creditMultiplier !== undefined ? ` · ${m.creditMultiplier}x` : "";
-        const star = m.enabled ? " ★" : "";
-        const selected = selectedVal === m.id ? "selected" : "";
-        return `<option value="${escapeHtml(m.id)}" ${selected}>${escapeHtml(m.name)} (${escapeHtml(m.id)})${mult}${star}</option>`;
-      })
-      .join("");
+          typeof m.creditMultiplier === "number"
+            ? m.creditMultiplier === 0
+              ? " · 免费(0x)"
+              : ` · ${m.creditMultiplier}x`
+            : "";
+        return `${m.name} (${m.id})${badgeText}${mult}`;
+      },
+    });
 
     return `
       <div class="role-policy-row">

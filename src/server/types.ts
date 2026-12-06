@@ -18,6 +18,7 @@ export interface DshModelInfo {
   imageEnabled?: boolean;
   defaultThinkingEffort?: string;
   supportsToolCall?: boolean;
+  badges?: string[];
 }
 
 export interface DshCatalog {

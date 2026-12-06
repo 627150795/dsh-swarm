@@ -109,6 +109,52 @@ function parseDshDumpYaml(rawText: string): ConfigPluginEntry[] {
   return Array.isArray(parsed) ? (parsed as ConfigPluginEntry[]) : [];
 }
 
+function extractActivePromoBadges(rawPromos: unknown): string[] {
+  if (!Array.isArray(rawPromos)) return [];
+  const now = Date.now();
+  const candidates: Array<{ label: string; isTier: boolean; priority: number }> = [];
+
+  for (const item of rawPromos) {
+    if (!item || typeof item !== "object") continue;
+    const promo = item as Record<string, unknown>;
+    const schedule =
+      promo.schedule && typeof promo.schedule === "object"
+        ? (promo.schedule as Record<string, unknown>)
+        : undefined;
+    if (schedule) {
+      if (typeof schedule.validFrom === "number" && now < schedule.validFrom) {
+        continue;
+      }
+      if (typeof schedule.validUntil === "number" && now > schedule.validUntil) {
+        continue;
+      }
+    }
+    const badge =
+      promo.badge && typeof promo.badge === "object"
+        ? (promo.badge as Record<string, unknown>)
+        : undefined;
+    const label = typeof badge?.label === "string" ? badge.label.trim() : "";
+    if (!label) continue;
+    const isTier = promo.source === "tier";
+    const priority = typeof promo.priority === "number" ? promo.priority : 0;
+    candidates.push({ label, isTier, priority });
+  }
+
+  candidates.sort((a, b) => {
+    if (a.isTier !== b.isTier) return a.isTier ? -1 : 1;
+    return b.priority - a.priority;
+  });
+
+  const out: string[] = [];
+  for (const c of candidates) {
+    if (!out.includes(c.label)) {
+      out.push(c.label);
+      if (out.length >= 2) break;
+    }
+  }
+  return out;
+}
+
 export async function loadDshCatalog(forceRefresh = false): Promise<DshCatalog> {
   if (cachedCatalog && !forceRefresh && Date.now() - cachedCatalog.refreshedAt < 60_000) {
     return cachedCatalog;
@@ -249,6 +295,7 @@ export async function loadDshCatalog(forceRefresh = false): Promise<DshCatalog> 
               : undefined;
           const contextBudget =
             typeof budgets[rawId] === "number" ? budgets[rawId] : contextWindow;
+          const badges = extractActivePromoBadges(rawModel.promos);
 
           models.push({
             id: uniqueId,
@@ -279,6 +326,7 @@ export async function loadDshCatalog(forceRefresh = false): Promise<DshCatalog> 
               typeof rawModel.supportsToolCall === "boolean"
                 ? rawModel.supportsToolCall
                 : undefined,
+            badges: badges.length > 0 ? badges : undefined,
           });
         }
       }
