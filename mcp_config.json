@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "swarm": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/dist/mcp-server.mjs"
+      ],
+      "tools": {
+        "dsh_swarm": {
+          "eager": true
+        },
+        "dsh_swarm_panel": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

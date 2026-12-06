@@ -1,0 +1,25 @@
+---
+name: dsh-swarm
+description: >-
+  当用户想启动“不消耗或极少消耗 Gemini Token 的多模型蜂群”、“用 dsh 里的模型组建多 Agent 团队协作”、
+  或在复杂编程任务中让多个外部模型（如 deepseek-v4-pro、glm-5.4、kimi-k3.1-pro 等）互相审查接力时激活。
+---
+
+# DSH 异构蜂群协作指南
+
+`dsh_swarm` 是由本机 DeepSeek Harness (`dsh`) 驱动的去中心化多模型蜂群系统。Worker 之间的共享看板读取、发帖互 `@` 唤醒、以及全部代码推理和工具调用均在 `dsh` 进程内闭环完成，**中间协作消耗 0 Gemini Token**，并实时镜像到反重力官方原装 **[Swarm](sidecar://swarm/swarm_board/)** 侧边栏面板。
+
+## 核心原则（省 Token + 官方原装 UI）
+
+1. **双面板同步开启（官方原装 Swarm + DSH 蜂群交互面板）**：新建蜂群（`action="new"`）时，务必将当前会话的 `Conversation ID`（或环境变量 `$ANTIGRAVITY_CONVERSATION_ID`）传入 `conversationId`，并可传入 `plan` 分组；这样反重力官方原装 **[Swarm](sidecar://swarm/swarm_board/)** 面板就会自动显示实时 **Overview、Board、Members（含状态闪烁与步数）与 `@mention` Graph**。与此同时，若当前会话已挂载 `dsh_swarm_panel`，**必须立即调用一次 `dsh_swarm_panel({})`** 自动在右侧边栏同步打开「DSH 蜂群」交互面板（供查看单只 `dsh` 小蜜蜂完整实时 Trace、0 Token `@` 定向修改与切换模型），并在回复中附上官方原装面板链接 `[Swarm](sidecar://swarm/swarm_board/)`，实现双面板并排协作。
+2. **双通道调用**：
+   - 若当前对话已挂载 `mcp_dsh-swarm_swarm_dsh_swarm`，直接调用该 MCP 工具；
+   - 若因尚未重启客户端导致当前对话暂未注入新插件工具声明，直接通过终端调用等价共享守护 CLI（插件目录通常位于 `~/.gemini/config/plugins/dsh-swarm`，以下以 `<PLUGIN_ROOT>` 代指；Windows PowerShell 下请用位置参数 `--key value` 或通过 stdin `-` 传 JSON，避免引号被剥离）：
+     `node "<PLUGIN_ROOT>/dist/cli.mjs" status`
+     或 `@' ...JSON... '@ | node "<PLUGIN_ROOT>/dist/cli.mjs" -`（两者连接同一后台守护进程，状态与官方 UI 100% 互通）。
+3. **一次性拉起并等待全员收敛**：依次 `add` 所有异构 Worker（显式传 `workspaceRoot`）后，调用一次 `wait`（如 `timeoutSec: 360`），不要高频轮询 `status`。
+4. **收尾合并与结案**：`share` / `branch` 模式下的成果在全员 `waiting` 后通过 `merge` 合并回主工作区；全部合并与验收通过后，调用 `action="finish"`（可传 `content` 摘要）向看板发布 `[done]` 结案帖，即可让官方原装 `Swarm` 面板的 `Running` 卡片清零、全部任务标记为 `✓ Done` 并保留完整复盘现场（无需调用 `kill`）。
+5. **尊重用户模型分配策略**：插件支持全局「模型策略」（`action="policy"`，或在「DSH 蜂群」交互面板的「模型策略」标签页切换）：
+   - **自动**（默认）或某角色设为 **auto**：由 Agent 根据任务复杂度自主选择最适合的 `dsh` 模型；
+   - **自定义**：用户在面板或配置中为特定角色（`architect` / `coder` / `reviewer` / `tester` / `researcher` / `default`）固定了模型时，`add` 成员会自动强制采用该角色配置模型；**严禁擅自绕过**（仅当用户在当前对话明确口头要求临时换用其他模型时，才可传 `overridePolicy: true`）。
+6. **Plan Mode 提示**：在 Plan Mode（规划阶段）下，写类工具会因只读隔离暂不出现在工具列表中，进入执行阶段后即可直接调用。

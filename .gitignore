@@ -1,0 +1,16 @@
+# 依赖与构建产物
+node_modules/
+dist/
+
+# 本机运行态数据（包含蜂群状态、Worktree 与含账号池配置的工作补丁）
+data/
+
+# 日志与临时文件
+*.log
+*.tmp
+.env
+.env.*
+
+# 系统垃圾文件
+.DS_Store
+Thumbs.db

@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>DSH 蜂群</title>
+    <style>/*__INLINE_CSS__*/</style>
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="title-group">
+          <span class="swarm-badge" id="working-badge">待命中</span>
+          <select class="swarm-select" id="swarm-select" title="切换历史或当前蜂群"></select>
+        </div>
+        <div class="topbar-actions">
+          <button class="btn btn-sm" id="btn-new-swarm">+ 新建蜂群</button>
+          <button class="btn btn-sm" id="btn-refresh">刷新</button>
+          <button class="btn btn-sm btn-primary" id="btn-send-chat" style="display: none">
+            结论发回对话
+          </button>
+        </div>
+      </header>
+
+      <div class="subbar">
+        <span class="subbar-path" id="workspace-path">工作区: -</span>
+        <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
+          <button type="button" class="policy-chip" id="policy-chip" title="点击切换自动或按角色自定义模型">策略: 自动</button>
+          <span id="wake-counter">互@: 0/20</span>
+        </div>
+      </div>
+
+      <nav class="tabs">
+        <button class="tab-btn active" data-tab="board">共享看板</button>
+        <button class="tab-btn" data-tab="roster">蜂群成员</button>
+        <button class="tab-btn" data-tab="trace">实时追踪</button>
+        <button class="tab-btn" data-tab="policy">模型策略</button>
+      </nav>
+
+      <main class="content-area">
+        <!-- 1. 共享看板 -->
+        <section class="panel active" id="panel-board">
+          <div class="scroll-body" id="board-list"></div>
+          <div class="composer">
+            <div class="mention-bar" id="mention-bar"></div>
+            <div class="composer-row">
+              <textarea
+                class="textarea"
+                id="post-input"
+                placeholder="输入指令并 @成员名 唤醒后台 dsh 协作（此操作消耗 0 Gemini Token，Ctrl+Enter 发送）"
+              ></textarea>
+              <button class="btn btn-primary" id="btn-post">发送</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2. 蜂群成员 -->
+        <section class="panel" id="panel-roster">
+          <div class="scroll-body">
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+              <strong style="font-size: 12.5px">团队花名册与模型分配</strong>
+              <button class="btn btn-sm btn-primary" id="btn-toggle-add">+ 招募成员</button>
+            </div>
+
+            <form class="add-form" id="add-worker-form" style="display: none">
+              <div class="form-grid">
+                <div>
+                  <label style="font-size: 11px; opacity: 0.8">成员代号 (a-z0-9-_)</label>
+                  <input class="input" id="add-name" placeholder="例如 reviewer" required />
+                </div>
+                <div>
+                  <label style="font-size: 11px; opacity: 0.8">底层 dsh 模型</label>
+                  <select class="select" id="add-model"></select>
+                </div>
+                <div>
+                  <label style="font-size: 11px; opacity: 0.8">工作区隔离</label>
+                  <select class="select" id="add-workspace">
+                    <option value="inherit">inherit（共享主目录）</option>
+                    <option value="share">share（复制未提交改动到 Worktree）</option>
+                    <option value="branch">branch（从 HEAD 新建隔离分支）</option>
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label style="font-size: 11px; opacity: 0.8">任务简报 (Brief)</label>
+                <textarea
+                  class="textarea"
+                  id="add-brief"
+                  placeholder="描述该成员负责的模块、验收标准和需要协同的 @对象"
+                  required
+                ></textarea>
+              </div>
+              <div style="display: flex; justify-content: flex-end; gap: 6px">
+                <button type="button" class="btn btn-sm" id="btn-cancel-add">取消</button>
+                <button type="submit" class="btn btn-sm btn-primary">启动成员</button>
+              </div>
+            </form>
+
+            <div id="roster-list" style="display: flex; flex-direction: column; gap: 8px"></div>
+          </div>
+        </section>
+
+        <!-- 3. 实时追踪 -->
+        <section class="panel" id="panel-trace">
+          <div style="padding: 10px 12px 0; display: flex; gap: 8px; align-items: center;">
+            <span style="font-size: 12px">查看成员：</span>
+            <select class="select" id="trace-worker-select" style="max-width: 240px"></select>
+          </div>
+          <div class="scroll-body" id="trace-list"></div>
+        </section>
+
+        <!-- 4. 模型分配策略 -->
+        <section class="panel" id="panel-policy">
+          <div class="scroll-body">
+            <div style="font-size: 12px; color: var(--color-text-secondary, #9da7b3)">
+              设置 Agent 招募新 DSH 蜂群成员时的默认模型选择方式（持久生效，已运行成员也可在「蜂群成员」页随时切换）：
+            </div>
+
+            <div class="mode-grid" id="policy-mode-grid">
+              <label class="mode-card active" data-mode-card="auto">
+                <div class="mode-head">
+                  <input type="radio" name="policy-mode" value="auto" checked />
+                  <span class="mode-title">1. 自动</span>
+                </div>
+                <div class="mode-desc">由 Agent 根据任务类型和复杂度自行选择最适合的 dsh 模型。</div>
+              </label>
+
+              <label class="mode-card" data-mode-card="custom">
+                <div class="mode-head">
+                  <input type="radio" name="policy-mode" value="custom" />
+                  <span class="mode-title">2. 自定义</span>
+                </div>
+                <div class="mode-desc">按下面不同角色分别指定固定模型；单个角色也可选择「自动」。</div>
+              </label>
+            </div>
+
+            <div class="role-policy-box" id="policy-roles-box">
+              <div class="role-policy-head">
+                <strong style="font-size: 12.5px">分角色模型配置</strong>
+                <button type="button" class="btn btn-sm" id="btn-reset-policy">全部重置为自动</button>
+              </div>
+              <div class="role-policy-list" id="policy-roles-list"></div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <div class="toast" id="toast"></div>
+    <script>/*__INLINE_JS__*/</script>
+  </body>
+</html>

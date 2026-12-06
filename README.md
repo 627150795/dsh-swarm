@@ -1,0 +1,181 @@
+# DSH 蜂群 (`dsh-swarm`)
+
+面向 **Google Antigravity** 的异构多模型蜂群（Swarm）MCP 插件与交互面板，由本机 **DeepSeek Harness (`dsh`)** 驱动后台 Worker 协作。
+
+> **核心价值**：主对话（如 Gemini）仅负责**任务编排与最终验收**；所有后台 Worker（`deepseek-v4-pro`、`glm-5.4`、`kimi-k3.1-pro`、`hy4std` 等）之间的编码、测试、互审与 `@mention` 自动接力全部在本机 `dsh` 进程内闭环完成，**中间多轮协作消耗 0 Gemini Token**，并实时镜像到 Antigravity 官方原装 `Swarm` 侧边栏面板。
+
+---
+
+## 核心特性
+
+1. **0 Gemini Token 去中心化 `@mention` 协作**
+   - 每个 `dsh` Worker 自动注入轻量级 stdio 看板桥接工具（`mcp__swarm__board_read` / `board_post` / `team_status` / `spawn_helper`）。
+   - 成员在共享看板发帖 `@队友` 时，后台守护进程自动按持久化 `sessionId` 唤醒目标 `dsh` 会话接力修改或复审，主对话无需介入。
+2. **官方原装 `Swarm` 面板 + 自研 `DSH 蜂群` 双面板协同**
+   - 零侵入按协议向会话 `.system_generated/swarm/` 写入轻量化镜像，激活 Antigravity 官方 `Swarm` 面板的 **Overview、Board、Members、Graph**。
+   - 配套开启自研 **`DSH 蜂群` MCP App 交互侧边栏**，补齐**完整实时 Trace 查看**、**0 Gemini Token 人类直接 `@` 指挥**、**在线切换模型**、**中断/合并/销毁**与**模型策略配置**。
+3. **Git Worktree 安全隔离与一键合并**
+   - 支持 `inherit`（共享工作区，适合审查/只读）、`share`（携带未提交改动隔离）、`branch`（从 `HEAD` 拉取独立干净分支并行写码）三种模式，收敛后自动合并回主工作区。
+4. **持久化的「自动 / 按角色自定义」模型策略**
+   - **自动模式**：由主 Agent 根据子任务性质自动挑最合适的 `dsh` 模型。
+   - **自定义模式**：按 `architect` / `coder` / `reviewer` / `tester` / `researcher` / `default` 六个角色槽位绑定固定模型（单个角色仍可设回 `auto`），持久化落盘并自动校验生效。
+5. **自动继承 `dsh-connect-workbuddy` 账号池与自动切号**
+   - 启动 Worker 时自动继承桌面端 `desktop/cordis.patch.yml` 的双区账号池配置（如 `pool.enabled` 与 `memberAccountIds`），与本机 `$DSH_HOME` 共享实时限频/耗尽冷却记录，单个账号额度耗尽或限频时底层自动切换备用账号重试。
+6. **自动 `[done]` 结案兜底**
+   - 调用 `action="finish"` 结案时，自动为未显式以 `[done]` 结尾的成员补发完结标记，确保官方 `Swarm` 面板全部任务干净收敛、不误报 `Running`。
+
+---
+
+## 工作流程概览
+
+```text
+用户下达复杂需求
+   │
+   ▼
+主对话 (Gemini)
+   ├── 1. action="new" + dsh_swarm_panel({}) ──▶ 同步点亮 官方 Swarm 面板 + DSH 蜂群交互面板
+   ├── 2. action="add" × N（按全局模型策略分配模型 + Git Worktree 隔离）
+   └── 3. action="wait"（主对话静默等待，不轮询）
+          │
+          ▼
+   后台守护进程 & dsh Worker 进程池（0 Gemini Token）
+     @coder (deepseek-v4-pro) ──@reviewer──▶ @reviewer (glm-5.4)
+          ▲                                       │
+          └──────── 发现边界问题，自动 @coder 返工 ◀┘
+                                                  │ 全员进入 waiting
+                                                  ▼
+主对话 (Gemini) 醒来收尾
+   ├── 4. action="merge" 合并所有 Worktree 代码回主工作区
+   ├── 5. 运行构建/单测最终验收
+   └── 6. action="finish"（自动补全 [done] + 发布结案摘要）
+```
+
+### 双面板职责对照
+
+| 使用场景 | 推荐面板 | 说明 |
+| :--- | :--- | :--- |
+| 全局目标、蜂巢状态、谁在 `@` 谁的拓扑图 | 官方原装 **`Swarm`** 面板 | 纯监控展示，实时同步步骤与 `@mention` 连线 |
+| 查看单只小蜜蜂完整推理过程与工具调用 | **`DSH 蜂群`** 交互面板 | 「实时追踪」标签页选择对应成员 |
+| **0 Gemini Token** 直接指挥某成员改需求 | **`DSH 蜂群`** 交互面板 | 「共享看板」底部直接输入 `@coder ...` 发送 |
+| 招募新成员 / 切换模型 / 合并分支 / 中断销毁 | **`DSH 蜂群`** 交互面板 | 「蜂群成员」标签页直接操作 |
+| 配置以后默认的自动或分角色模型规则 | **`DSH 蜂群`** 交互面板 | 「模型策略」标签页一键切换 |
+
+---
+
+## 环境要求
+
+- **Node.js**：20 及以上（建议 22+ / 24+）
+- **Git**：已安装并可在命令行调用（用于 `share` / `branch` Worktree 隔离）
+- **Google Antigravity**：支持插件与 MCP Apps 的桌面端
+- **DeepSeek Harness (`@deepseek-ai/dsh`)**：已全局安装 `dsh`，且在本机完成了模型登录与账号配置（如 `dsh-connect-workbuddy`）
+
+---
+
+## 安装与启用
+
+### 1. 克隆到 Antigravity 插件目录
+
+将仓库克隆到 Antigravity 的默认配置插件目录（Windows 亦可通过 `mklink /J` 目录联接挂载）：
+
+```bash
+git clone https://github.com/627150795/dsh-swarm.git ~/.gemini/config/plugins/dsh-swarm
+cd ~/.gemini/config/plugins/dsh-swarm
+```
+
+> **Windows PowerShell 目录联接示例**（如源码存放在其他盘符）：
+> ```powershell
+> git clone https://github.com/627150795/dsh-swarm.git E:\path\to\dsh-swarm
+> cmd /c mklink /J "$env:USERPROFILE\.gemini\config\plugins\dsh-swarm" "E:\path\to\dsh-swarm"
+> ```
+
+### 2. 安装依赖并构建
+
+```bash
+npm install
+npm run typecheck
+npm run build
+```
+
+构建完成后会在 `dist/` 目录产出：
+- `dist/mcp-server.mjs`（MCP 服务及后台守护进程入口）
+- `dist/cli.mjs`（等价 CLI 入口，与守护进程互通）
+- `dist/worker-board-mcp.mjs`（注入 Worker 的看板 MCP 桥）
+- `dist/app.html`（单文件自包含交互面板）
+
+### 3. 在 Antigravity 中启用
+
+1. 打开 Antigravity 的 **Plugins** 管理页面，启用 **`DSH 蜂群` (`dsh-swarm`)**（如已打开过请重新开关一次或重启客户端以刷新 MCP 工具挂载）。
+2. 开始新对话后，直接用自然语言提出协作需求即可，例如：
+   - “用 DSH 蜂群帮我重构 `src/auth` 模块并补齐单元测试，审查通过后合并。”
+   - “用 DSH 蜂群，本次临时用 `deepseek-v4-pro` 写代码、`kimi-k3.1-pro` 写测试、`glm-5.4` 审查。”
+
+---
+
+## CLI 与守护进程快捷命令
+
+`cli.mjs` 与 MCP Server 共享同一后台守护进程，适合脚本化检查或备用调用：
+
+```bash
+# 查看当前活跃蜂群状态与模型策略
+node dist/cli.mjs status
+
+# 列出本机 dsh 可用模型目录
+node dist/cli.mjs models
+
+# 切换模型分配策略（自动 / 按角色自定义）
+node dist/cli.mjs policy --policyMode custom --roleModels '{"coder":"deepseek-v4-pro","reviewer":"glm-5.4"}'
+node dist/cli.mjs policy --policyMode auto
+
+# 运行端到端冒烟验证（会真实调用本机 dsh 模型）
+node scripts/verify-e2e.mjs
+```
+
+---
+
+## 可选环境变量
+
+| 变量名 | 用途 | 默认值 |
+| :--- | :--- | :--- |
+| `DSH_HOME` | 指定本机 `.dsh` 配置根目录 | `~/.dsh` |
+| `DSH_BIN_JS` | 手动指定 `@deepseek-ai/dsh/lib/bin.js` 路径 | 自动从 `PATH` / Node 同级 / `npm root -g` 探测 |
+| `DSH_SWARM_ROOT` | 手动覆盖插件根目录 | 自动识别（穿透软链接/目录联接） |
+| `DSH_SWARM_DATA_DIR` | 自定义运行状态、Worktree 与策略存储目录 | `<PLUGIN_ROOT>/data` |
+| `DSH_SWARM_VERIFY_REPO` | 指定 `verify-e2e.mjs` 临时测试仓库路径 | 系统临时目录下的 `dsh-swarm-verify` |
+
+---
+
+## 目录结构
+
+```text
+dsh-swarm/
+├── assets/                   # 插件图标资源
+├── scripts/
+│   ├── build.mjs             # esbuild 构建脚本
+│   └── verify-e2e.mjs        # MCP + Worktree + @mention 端到端验证脚本
+├── skills/dsh-swarm/
+│   └── SKILL.md              # Antigravity Skill 行为指引
+├── src/
+│   ├── cli/cli.ts            # 共享守护 CLI 入口
+│   ├── server/
+│   │   ├── daemon-client.ts  # 守护进程 HTTP 客户端
+│   │   ├── dsh-catalog.ts    # dsh CLI 发现、模型目录与账号池读取
+│   │   ├── index.ts          # MCP Server 与 App 资源注册
+│   │   ├── native-ui-sync.ts # Antigravity 官方 Swarm 面板协议镜像
+│   │   ├── orchestrator.ts   # 蜂群状态机、@mention 唤醒与 Worktree 编排
+│   │   ├── paths.ts          # 跨平台统一路径与数据目录解析
+│   │   ├── state.ts          # 蜂群状态与模型策略持久化
+│   │   ├── types.ts          # 核心类型定义
+│   │   └── worktree.ts       # Git Worktree 创建、Diff 与合并
+│   ├── ui/                   # 自研 MCP App 交互侧边栏源码
+│   └── worker/               # 注入 dsh Worker 的零依赖 stdio MCP 桥
+├── mcp_config.json           # Antigravity MCP 服务清单
+├── plugin.json               # Antigravity 插件元信息
+├── package.json
+└── tsconfig.json
+```
+
+---
+
+## 开源协议
+
+[MIT License](./LICENSE)

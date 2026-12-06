@@ -1,0 +1,29 @@
+{
+  "name": "dsh-swarm",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "面向 Antigravity 的 DSH 异构蜂群 MCP App 插件",
+  "license": "MIT",
+  "homepage": "https://github.com/627150795/dsh-swarm",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/627150795/dsh-swarm.git"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "js-yaml": "^4.1.0",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@types/js-yaml": "^4.0.9",
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.0"
+  }
+}

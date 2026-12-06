@@ -1,0 +1,21 @@
+{
+  "name": "dsh-swarm",
+  "displayName": "DSH 蜂群",
+  "version": "0.1.0",
+  "description": "使用本机 DeepSeek Harness (dsh) 多模型驱动的去中心化蜂群协作面板与 MCP 插件，Worker 间 @mention 互评不消耗 Gemini Token。",
+  "logo": "assets/logo.svg",
+  "license": "MIT",
+  "keywords": [
+    "swarm",
+    "dsh",
+    "deepseek",
+    "multi-agent",
+    "mcp-app",
+    "worktree"
+  ],
+  "suggestedPrompts": [
+    "列出当前 dsh 可用的全部模型",
+    "组建一个 DSH 蜂群，用 deepseek-v4-pro 写代码、glm-5.4 审查",
+    "打开 DSH 蜂群侧边栏面板查看进度"
+  ]
+}
