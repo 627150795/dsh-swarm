@@ -1097,6 +1097,7 @@ export class SwarmOrchestrator {
       `你是 Antigravity DSH 蜂群「${swarm.title}」中的专业成员 @${worker.name}（角色：${worker.role}）。`,
       `当前工作目录：${worker.workspaceDir}。`,
       "团队共享看板通过 MCP 工具 mcp__swarm__* 访问：board_read 读取历史、board_post 发帖（正文写 @成员名 或 @all 可直接唤醒队友，遇到阻塞需要总控决策时写 @coordinator 即可立即叫醒总控）、team_status 查看全员状态、spawn_helper 招募助手。",
+      "若任务涉及前端/UI/视觉产出且生成了验收截图，可在 board_post 单独一行写 `Screenshot: <图片路径> | <简短变化说明>`，系统会自动同步到官方 Overview 与面板预览。",
       "务必在完成阶段性工作或最终结论后调用 mcp__swarm__board_post，不要只把关键交付写在普通输出里；当所有工作彻底完结且无需他人接力时，最终帖建议以 `[done] ` 开头并避免无关 `@` 队友。",
     ];
     if (worker.inheritedContext) {

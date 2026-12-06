@@ -741,3 +741,27 @@ body {
   color: var(--color-text-secondary, #9da7b3);
   font-size: 12px;
 }
+
+.shot-links {
+  margin-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.shot-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(56, 139, 253, 0.35);
+  background: rgba(56, 139, 253, 0.1);
+  color: var(--color-text-info, #58a6ff);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.shot-link:hover {
+  background: rgba(56, 139, 253, 0.2);
+}

@@ -151,6 +151,50 @@ function formatMentions(text: string): string {
   );
 }
 
+const BOARD_SHOT_RE =
+  /^\s*(?:[-*]\s*)?(?:screenshot|截图)\s*[:：]\s*`?([^`|]+?\.(?:png|jpe?g|webp))`?\s*(?:\|\s*(.+?))?\s*$/i;
+
+function pathToFileUri(rawPath: string, workspaceRoot: string): string {
+  const trimmed = rawPath.trim();
+  const isWinAbs = /^[a-zA-Z]:[\\/]/.test(trimmed);
+  const isPosixAbs = trimmed.startsWith("/");
+  let abs = trimmed;
+  if (!isWinAbs && !isPosixAbs) {
+    const base = workspaceRoot.replace(/[\\/]+$/, "");
+    const rel = trimmed.replace(/^[.\\/]+/, "");
+    abs = base.includes("\\") ? `${base}\\${rel.replace(/\//g, "\\")}` : `${base}/${rel}`;
+  }
+  const norm = abs.replace(/\\/g, "/");
+  return norm.startsWith("/") ? `file://${norm}` : `file:///${norm}`;
+}
+
+function formatBoardMessageBody(text: string, workspaceRoot: string): string {
+  const shots: Array<{ uri: string; fileName: string; caption: string }> = [];
+  for (const line of text.split(/\r?\n/)) {
+    const m = BOARD_SHOT_RE.exec(line);
+    if (!m) continue;
+    const rawPath = m[1].trim();
+    const caption = m[2]?.trim() ?? "";
+    const norm = rawPath.replace(/\\/g, "/");
+    const fileName = norm.split("/").pop() || rawPath;
+    shots.push({
+      uri: pathToFileUri(rawPath, workspaceRoot),
+      fileName,
+      caption,
+    });
+  }
+
+  const bodyHtml = formatMentions(text);
+  if (shots.length === 0) return bodyHtml;
+  const chipsHtml = shots
+    .map(
+      (s) =>
+        `<button type="button" class="shot-link" data-open-uri="${escapeHtml(s.uri)}">🖼 截图预览: ${escapeHtml(s.fileName)}${s.caption ? ` — ${escapeHtml(s.caption)}` : ""}</button>`,
+    )
+    .join("");
+  return `${bodyHtml}<div class="shot-links">${chipsHtml}</div>`;
+}
+
 function formatTime(ts: number): string {
   try {
     return new Date(ts).toLocaleTimeString("zh-CN", { hour12: false });
@@ -386,7 +430,7 @@ function renderAll(data: UiPayload): void {
                 </div>
                 <span style="opacity:0.65">${formatTime(m.ts)}</span>
               </div>
-              <div class="msg-body">${formatMentions(m.content)}</div>
+              <div class="msg-body">${formatBoardMessageBody(m.content, data.swarm.workspaceRoot)}</div>
             </div>
           `;
         })
@@ -667,7 +711,7 @@ function renderWorkerDrawer(data: UiPayload): void {
                 </div>
                 <span style="opacity:0.65">${formatTime(m.ts)}</span>
               </div>
-              <div class="msg-body">${formatMentions(m.content)}</div>
+              <div class="msg-body">${formatBoardMessageBody(m.content, data.swarm.workspaceRoot)}</div>
             </div>
           `;
         })
@@ -1012,9 +1056,15 @@ function setupEventListeners(): void {
     }
   });
 
-  // 看板中点击小蜜蜂作者名直达专属抽屉
-  el<HTMLDivElement>("board-list").addEventListener("click", (e) => {
-    const btn = (e.target as HTMLElement).closest<HTMLElement>("[data-open-worker]");
+  // 看板中点击小蜜蜂作者名直达专属抽屉，或点击截图预览芯片直接打开图片
+  el<HTMLDivElement>("board-list").addEventListener("click", async (e) => {
+    const target = e.target as HTMLElement;
+    const shotBtn = target.closest<HTMLButtonElement>("[data-open-uri]");
+    if (shotBtn?.dataset.openUri) {
+      await openFileUri(shotBtn.dataset.openUri);
+      return;
+    }
+    const btn = target.closest<HTMLElement>("[data-open-worker]");
     const name = btn?.dataset.openWorker;
     if (name) {
       openWorkerDrawer(name);

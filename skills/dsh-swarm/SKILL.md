@@ -23,8 +23,9 @@ description: >-
    - **异步后台等待（强烈推荐用于多阶段/长耗时任务）**：一次性 `add` 所有异构 Worker（显式传 `workspaceRoot`）后，不要阻塞轮询 `status`；请直接通过 `run_command`（`WaitMsBeforeAsync: 500`，`NotificationTimeoutSeconds: 1800`）在后台挂起：
      `node "<PLUGIN_ROOT>/dist/cli.mjs" wait --timeoutSec 1800`
      随后**立刻停止调用工具结束本回合进入休眠（0 Token，用户随时可插话）**；一旦全员收敛、或有成员 `@coordinator` 求助、或后台看门狗发现进程静默超过 5 分钟发出告警，系统都会自动唤醒主控！（短小快任务也可直接调用一次 `dsh_swarm(action="wait", timeoutSec=300)`）。
-4. **收尾合并与结案**：`share` / `branch` 模式下的成果在全员 `waiting` 后通过 `merge` 合并回主工作区；全部合并与验收通过后，调用 `action="finish"`（可传 `content` 摘要）向看板发布 `[done]` 结案帖，即可让官方原装 `Swarm` 面板的 `Running` 卡片清零、全部任务标记为 `✓ Done` 并保留完整复盘现场（无需调用 `kill`）。
-5. **尊重用户模型分配策略**：插件支持全局「模型策略」（`action="policy"`，或在「DSH 蜂群」交互面板的「模型策略」标签页切换）：
+4. **前端/视觉任务截图回传**：涉及 UI/页面/视觉产出的任务，可在 Worker `brief` 中指示其在验收截图后于 `board_post` 单独一行写 `Screenshot: <图片路径> | <简短说明>`，系统会自动把图片镜像至官方目录并在双面板提供预览。
+5. **收尾合并与结案**：`share` / `branch` 模式下的成果在全员 `waiting` 后通过 `merge` 合并回主工作区；全部合并与验收通过后，调用 `action="finish"`（可传 `content` 摘要）向看板发布 `[done]` 结案帖，即可让官方原装 `Swarm` 面板的 `Running` 卡片清零、全部任务标记为 `✓ Done` 并保留完整复盘现场（无需调用 `kill`）。
+6. **尊重用户模型分配策略**：插件支持全局「模型策略」（`action="policy"`，或在「DSH 蜂群」交互面板的「模型策略」标签页切换）：
    - **自动**（默认）或某角色设为 **auto**：由 Agent 根据任务复杂度自主选择最适合的 `dsh` 模型；
    - **自定义**：用户在面板或配置中为特定角色（`architect` / `coder` / `reviewer` / `tester` / `researcher` / `default`）固定了模型时，`add` 成员会自动强制采用该角色配置模型；**严禁擅自绕过**（仅当用户在当前对话明确口头要求临时换用其他模型时，才可传 `overridePolicy: true`）。
-6. **Plan Mode 提示**：在 Plan Mode（规划阶段）下，写类工具会因只读隔离暂不出现在工具列表中，进入执行阶段后即可直接调用。
+7. **Plan Mode 提示**：在 Plan Mode（规划阶段）下，写类工具会因只读隔离暂不出现在工具列表中，进入执行阶段后即可直接调用。

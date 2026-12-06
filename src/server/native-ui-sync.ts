@@ -1,14 +1,16 @@
 import { createHash } from "node:crypto";
 import {
   appendFileSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   renameSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import type { SwarmPlan, SwarmState, WorkerState } from "./types.js";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import type { BoardMessage, SwarmPlan, SwarmState, WorkerState } from "./types.js";
 
 const CONV_ID_RE = /^[0-9a-f-]{8,}$/i;
 
@@ -80,6 +82,112 @@ function buildDefaultPlan(swarm: SwarmState): SwarmPlan {
   };
 }
 
+function buildEffectivePlan(swarm: SwarmState): SwarmPlan {
+  if (!swarm.plan) {
+    return buildDefaultPlan(swarm);
+  }
+  const activeWorkers = Object.values(swarm.workers).filter(
+    (w) => w.status !== "killed",
+  );
+  const tasks: Record<string, string> = { ...(swarm.plan.tasks ?? {}) };
+  const threads = (swarm.plan.threads ?? []).map((t) => ({
+    ...t,
+    tasks: [...(t.tasks ?? [])],
+  }));
+
+  const coveredWorkers = new Set<string>();
+  for (const [k, v] of Object.entries(tasks)) {
+    coveredWorkers.add(k);
+    if (typeof v === "string" && swarm.workers[v]) {
+      coveredWorkers.add(v);
+    }
+  }
+  for (const t of threads) {
+    for (const item of t.tasks) {
+      coveredWorkers.add(item);
+    }
+  }
+
+  const missing = activeWorkers.filter((w) => !coveredWorkers.has(w.name));
+  if (missing.length > 0) {
+    for (const w of missing) {
+      const briefLine =
+        w.role && w.role !== w.name
+          ? w.role
+          : w.brief.split(/\r?\n/)[0].slice(0, 48);
+      tasks[w.name] = `${briefLine} (${w.model})`;
+    }
+    threads.push({
+      id: "t-extra-workers",
+      title: "追加协同任务",
+      goal: "动态招募成员交付项",
+      tasks: missing.map((w) => w.name),
+    });
+  }
+
+  return {
+    goal: swarm.plan.goal,
+    tasks,
+    threads,
+  };
+}
+
+const SHOT_LINE_RE =
+  /^\s*(?:[-*]\s*)?(?:screenshot|截图)\s*[:：]\s*`?([^`|]+?\.(?:png|jpe?g|webp))`?\s*(?:\|\s*(.+?))?\s*$/i;
+const MAX_SHOT_BYTES = 8 * 1024 * 1024;
+
+function rewriteBoardMessageScreenshots(
+  swarm: SwarmState,
+  m: BoardMessage,
+  appData: string,
+): string {
+  if (m.authorKind !== "worker") {
+    return m.content;
+  }
+  const worker = swarm.workers[m.author];
+  if (!worker) return m.content;
+  if (!worker.nativeConvId) {
+    worker.nativeConvId = deterministicWorkerUuid(swarm.id, worker.name);
+  }
+
+  const lines = m.content.split(/\r?\n/);
+  let changed = false;
+  const outLines = lines.map((line) => {
+    const match = SHOT_LINE_RE.exec(line);
+    if (!match) return line;
+    const rawPath = match[1].trim();
+    const caption = match[2]?.trim() ?? "";
+    const absPath = isAbsolute(rawPath)
+      ? resolve(rawPath)
+      : resolve(worker.workspaceDir || swarm.workspaceRoot, rawPath);
+    if (!existsSync(absPath)) return line;
+
+    try {
+      const st = statSync(absPath);
+      if (!st.isFile() || st.size > MAX_SHOT_BYTES) return line;
+      const safeName = basename(absPath).replace(/[^a-zA-Z0-9._-]/g, "_");
+      const targetDir = join(
+        appData,
+        "brain",
+        worker.nativeConvId!,
+        "screenshots",
+      );
+      mkdirSync(targetDir, { recursive: true });
+      const targetFile = join(targetDir, `seq-${m.seq}-${safeName}`);
+      if (!existsSync(targetFile)) {
+        copyFileSync(absPath, targetFile);
+      }
+      changed = true;
+      const normPath = targetFile.replace(/\\/g, "/");
+      return `Screenshot: ${normPath}${caption ? ` | ${caption.slice(0, 80)}` : ""}`;
+    } catch {
+      return line;
+    }
+  });
+
+  return changed ? outLines.join("\n") : m.content;
+}
+
 export function syncNativeSwarmView(
   swarm: SwarmState,
   targetConvId?: string,
@@ -125,8 +233,8 @@ export function syncNativeSwarmView(
     JSON.stringify({ title: swarm.title, members }, null, 2),
   );
 
-  // 2. 写入 plan.json（点亮官方 Overview 标签页）
-  const planObj = swarm.plan ?? buildDefaultPlan(swarm);
+  // 2. 写入 plan.json（点亮官方 Overview 标签页并自动补齐动态新增成员）
+  const planObj = buildEffectivePlan(swarm);
   atomicWriteText(join(swarmDir, "plan.json"), JSON.stringify(planObj, null, 2));
 
   // 3. 追加写入 board.jsonl（严格只追加新行以兼容官方 readBoardCached 的 inode/offset 缓存）
@@ -137,7 +245,7 @@ export function syncNativeSwarmView(
         JSON.stringify({
           seq: m.seq,
           agent: m.author === "human" ? "coordinator" : m.author,
-          text: m.content,
+          text: rewriteBoardMessageScreenshots(swarm, m, appData),
           time: formatLocalTime(m.ts),
         }),
       )
@@ -154,7 +262,7 @@ export function syncNativeSwarmView(
         JSON.stringify({
           seq: m.seq,
           agent: m.author === "human" ? "coordinator" : m.author,
-          text: m.content,
+          text: rewriteBoardMessageScreenshots(swarm, m, appData),
           time: formatLocalTime(m.ts),
         }),
       )
