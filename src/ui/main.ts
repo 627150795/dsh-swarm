@@ -107,10 +107,14 @@ const app = new App({ name: "DSH 蜂群", version: "0.1.0" }, {});
 
 let currentData: UiPayload | null = null;
 let selectedTraceWorker = "";
+let activeDrawerWorker = "";
+let activeDrawerTab: "chat" | "trace" | "info" = "chat";
 let lastBoardSignature = "";
 let lastRosterSignature = "";
 let lastTraceSignature = "";
 let lastPolicySignature = "";
+let lastDrawerBodySig = "";
+let lastDrawerControlsSig = "";
 let pollTimer: number | null = null;
 let isPolling = false;
 
@@ -172,6 +176,60 @@ async function callAppTool(
     return res.structuredContent as unknown as UiPayload;
   }
   return null;
+}
+
+async function openFileUri(uri: string): Promise<void> {
+  try {
+    const rawApp = app as unknown as {
+      request: (
+        req: { method: string; params: Record<string, unknown> },
+        schema: unknown,
+      ) => Promise<{ isError?: boolean }>;
+    };
+    await rawApp.request(
+      {
+        method: "com.google.antigravity/toggle-aux-pane",
+        params: { tabType: "fileView", uri },
+      },
+      z.object({ isError: z.boolean().optional() }).passthrough(),
+    );
+  } catch {
+    showToast("当前视图不支持侧边栏直接打开文件");
+  }
+}
+
+function openWorkerDrawer(workerName: string): void {
+  if (!workerName) return;
+  activeDrawerWorker = workerName;
+  activeDrawerTab = "chat";
+  lastDrawerBodySig = "";
+  lastDrawerControlsSig = "";
+  const drawer = el<HTMLElement>("worker-drawer");
+  drawer.classList.add("open");
+  drawer.setAttribute("aria-hidden", "false");
+  syncDrawerSubtabs();
+  if (currentData) {
+    renderWorkerDrawer(currentData);
+  }
+  const input = el<HTMLTextAreaElement>("drawer-input");
+  input.placeholder = `直接给 @${workerName} 发消息（自动 @${workerName}，0 Gemini Token，Ctrl+Enter 发送）`;
+  input.focus();
+}
+
+function closeWorkerDrawer(): void {
+  if (!activeDrawerWorker) return;
+  activeDrawerWorker = "";
+  lastDrawerBodySig = "";
+  lastDrawerControlsSig = "";
+  const drawer = el<HTMLElement>("worker-drawer");
+  drawer.classList.remove("open");
+  drawer.setAttribute("aria-hidden", "true");
+}
+
+function syncDrawerSubtabs(): void {
+  document.querySelectorAll<HTMLButtonElement>(".drawer-subtab").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.drawerTab === activeDrawerTab);
+  });
 }
 
 function renderAll(data: UiPayload): void {
@@ -257,16 +315,20 @@ function renderAll(data: UiPayload): void {
       boardList.innerHTML =
         '<div class="empty">看板暂无消息。你可以点击「蜂群成员」招募 dsh 模型队友，或直接在下方输入指令。</div>';
     } else {
+      const workerNames = new Set(data.workers.map((w) => w.name));
       boardList.innerHTML = data.messages
         .map((m) => {
           const modelTag = m.authorModel
             ? `<span class="pill">${escapeHtml(m.authorModel)}</span>`
             : "";
+          const authorEl = workerNames.has(m.author)
+            ? `<button type="button" class="msg-author-btn" data-open-worker="${escapeHtml(m.author)}" title="点击进入 @${escapeHtml(m.author)} 专属对话与模型切换">#${m.seq} @${escapeHtml(m.author)}</button>`
+            : `<span>#${m.seq} @${escapeHtml(m.author)}</span>`;
           return `
             <div class="msg-card kind-${escapeHtml(m.authorKind)}">
               <div class="msg-header">
                 <div class="msg-author">
-                  <span>#${m.seq} @${escapeHtml(m.author)}</span>
+                  ${authorEl}
                   ${modelTag}
                 </div>
                 <span style="opacity:0.65">${formatTime(m.ts)}</span>
@@ -327,7 +389,7 @@ function renderAll(data: UiPayload): void {
                 </div>`;
 
           return `
-            <div class="worker-card">
+            <div class="worker-card is-clickable" data-open-worker="${escapeHtml(w.name)}" title="点击进入 @${escapeHtml(w.name)} 专属对话与模型切换">
               <div class="worker-head">
                 <div class="worker-title">
                   <span class="dot dot-${escapeHtml(w.status)}"></span>
@@ -343,6 +405,7 @@ function renderAll(data: UiPayload): void {
                 ${w.sessionId ? `<span>会话: ${escapeHtml(w.sessionId.slice(0, 16))}…</span>` : ""}
               </div>
               <div class="worker-controls">
+                <button type="button" class="btn btn-sm btn-primary" data-open-worker="${escapeHtml(w.name)}">对话 / 详情</button>
                 <select class="select" style="width:auto;min-width:160px;padding:3px 6px;font-size:11.5px" data-switch-model="${escapeHtml(w.name)}" ${w.status === "working" ? "disabled" : ""}>
                   ${modelOptions}
                 </select>
@@ -420,6 +483,164 @@ function renderAll(data: UiPayload): void {
 
   // 4. 模型分配策略视图
   renderModelPolicy(data);
+
+  // 5. 若单成员专属抽屉处于打开状态，实时同步其模型、轨迹与 1对1 对话
+  renderWorkerDrawer(data);
+}
+
+function renderWorkerDrawer(data: UiPayload): void {
+  if (!activeDrawerWorker) return;
+  const w = data.workers.find((item) => item.name === activeDrawerWorker);
+  if (!w) {
+    closeWorkerDrawer();
+    return;
+  }
+
+  const dot = el<HTMLSpanElement>("drawer-worker-dot");
+  dot.className = `dot dot-${w.status}`;
+  el<HTMLElement>("drawer-worker-title").textContent = `@${w.name}`;
+  el<HTMLSpanElement>("drawer-worker-status").textContent = statusText(w.status);
+  el<HTMLSpanElement>("drawer-worker-tokens").textContent =
+    `Token: ${w.usage.totalTokens.toLocaleString()}`;
+  el<HTMLButtonElement>("drawer-tab-trace").textContent =
+    `实时 Trace (${w.liveTrace.length})`;
+
+  const latestTrace = w.liveTrace[w.liveTrace.length - 1];
+  const activityText = latestTrace
+    ? `${w.currentActivity} · 最新: [${latestTrace.kind}] ${latestTrace.summary}`
+    : w.currentActivity;
+  const activityBar = el<HTMLDivElement>("drawer-activity-bar");
+  activityBar.textContent = activityText;
+  activityBar.title = activityText;
+
+  // 模型下拉与快捷控制按钮（聚焦下拉时跳过更新，避免展开菜单被打断）
+  const modelSel = el<HTMLSelectElement>("drawer-model-select");
+  const controlsSig = `${w.name}:${w.provider}:${w.model}:${w.status}:${w.workspaceMode}:${data.catalog.models.length}`;
+  if (controlsSig !== lastDrawerControlsSig && document.activeElement !== modelSel) {
+    lastDrawerControlsSig = controlsSig;
+    modelSel.disabled = w.status === "working";
+    modelSel.innerHTML = data.catalog.models
+      .map((m) => {
+        const rawId = m.modelId ?? m.id;
+        const isSelected = rawId === w.model && m.provider === w.provider;
+        return `<option value="${escapeHtml(m.id)}" ${isSelected ? "selected" : ""}>${escapeHtml(m.name)} (${escapeHtml(rawId)})</option>`;
+      })
+      .join("");
+
+    el<HTMLDivElement>("drawer-actions").innerHTML = [
+      w.status === "working"
+        ? `<button type="button" class="btn btn-sm btn-danger" data-drawer-action="interrupt">中断</button>`
+        : `<button type="button" class="btn btn-sm" data-drawer-action="wake">唤醒</button>`,
+      w.workspaceMode !== "inherit"
+        ? `<button type="button" class="btn btn-sm" data-drawer-action="merge" ${w.status === "working" ? "disabled" : ""}>合并</button>`
+        : "",
+      `<button type="button" class="btn btn-sm btn-danger" data-drawer-action="kill">解散</button>`,
+    ].join("");
+  }
+
+  // 主体区域：按子标签轻量渲染
+  const relatedMsgs = data.messages.filter(
+    (m) =>
+      m.author === w.name ||
+      m.mentions.includes(w.name) ||
+      m.mentions.includes("all"),
+  );
+  const bodySig =
+    activeDrawerTab === "chat"
+      ? `chat:${w.name}:${relatedMsgs.length}:${relatedMsgs[relatedMsgs.length - 1]?.seq ?? 0}`
+      : activeDrawerTab === "trace"
+        ? `trace:${w.name}:${w.liveTrace.length}:${latestTrace?.id ?? ""}`
+        : `info:${w.name}:${w.workspaceDir}:${w.branchName ?? ""}:${w.sessionId ?? ""}:${w.changes.map((c) => `${c.status}:${c.path}`).join(",")}`;
+
+  if (bodySig === lastDrawerBodySig) return;
+  lastDrawerBodySig = bodySig;
+
+  const body = el<HTMLDivElement>("drawer-body");
+  const wasNearBottom =
+    body.scrollHeight - body.scrollTop - body.clientHeight < 60;
+
+  if (activeDrawerTab === "chat") {
+    if (relatedMsgs.length === 0) {
+      body.innerHTML = `<div class="empty">还没有与 @${escapeHtml(w.name)} 的专属对话记录。直接在下方输入消息即可 0 Gemini Token 唤醒它。</div>`;
+    } else {
+      body.innerHTML = relatedMsgs
+        .map((m) => {
+          const modelTag = m.authorModel
+            ? `<span class="pill">${escapeHtml(m.authorModel)}</span>`
+            : "";
+          return `
+            <div class="msg-card kind-${escapeHtml(m.authorKind)}">
+              <div class="msg-header">
+                <div class="msg-author">
+                  <span>#${m.seq} @${escapeHtml(m.author)}</span>
+                  ${modelTag}
+                </div>
+                <span style="opacity:0.65">${formatTime(m.ts)}</span>
+              </div>
+              <div class="msg-body">${formatMentions(m.content)}</div>
+            </div>
+          `;
+        })
+        .join("");
+      if (wasNearBottom) {
+        body.scrollTop = body.scrollHeight;
+      }
+    }
+    return;
+  }
+
+  if (activeDrawerTab === "trace") {
+    if (w.liveTrace.length === 0) {
+      body.innerHTML = '<div class="empty">暂无执行轨迹记录。</div>';
+    } else {
+      body.innerHTML = w.liveTrace
+        .slice()
+        .reverse()
+        .map(
+          (t) => `
+          <div class="trace-item">
+            <div style="display:flex;justify-content:space-between;gap:8px">
+              <strong>[${escapeHtml(t.kind)}] ${escapeHtml(t.summary)}</strong>
+              <span style="opacity:0.6;font-size:11px">${formatTime(t.ts)}</span>
+            </div>
+            ${t.detail ? `<div class="trace-detail">${escapeHtml(t.detail)}</div>` : ""}
+          </div>
+        `,
+        )
+        .join("");
+    }
+    return;
+  }
+
+  const filesHtml =
+    w.changes.length === 0
+      ? '<span style="opacity:0.7">暂无未合并的工作区文件变更</span>'
+      : w.changes
+          .map(
+            (c) =>
+              `<button type="button" class="file-link" data-open-uri="${escapeHtml(c.uri)}">[${escapeHtml(c.status)}] ${escapeHtml(c.path)}</button>`,
+          )
+          .join("");
+
+  body.innerHTML = `
+    <div class="drawer-info-card">
+      <strong>基本信息</strong>
+      <div>角色: ${escapeHtml(w.role)}</div>
+      <div>模型: ${escapeHtml(w.provider)} / ${escapeHtml(w.model)}</div>
+      <div>工作区模式: ${escapeHtml(w.workspaceMode)}${w.branchName ? ` (${escapeHtml(w.branchName)})` : ""}</div>
+      <div>目录: ${escapeHtml(w.workspaceDir)}</div>
+      ${w.sessionId ? `<div>持久化会话: ${escapeHtml(w.sessionId)}</div>` : ""}
+      ${w.lastError ? `<div style="color:#f85149">最近错误: ${escapeHtml(w.lastError)}</div>` : ""}
+    </div>
+    <div class="drawer-info-card">
+      <strong>任务简报 (Brief)</strong>
+      <div class="drawer-brief">${escapeHtml(w.brief)}</div>
+    </div>
+    <div class="drawer-info-card">
+      <strong>工作区变更 (${w.changes.length})</strong>
+      ${filesHtml}
+    </div>
+  `;
 }
 
 function renderModelPolicy(data: UiPayload): void {
@@ -574,6 +795,7 @@ function setupEventListeners(): void {
 
   // 切换蜂群
   el<HTMLSelectElement>("swarm-select").addEventListener("change", async (e) => {
+    closeWorkerDrawer();
     const targetId = (e.target as HTMLSelectElement).value;
     const payload = await callAppTool("app_worker_action", {
       action: "switch_swarm",
@@ -589,6 +811,7 @@ function setupEventListeners(): void {
 
   // 新建蜂群
   el<HTMLButtonElement>("btn-new-swarm").addEventListener("click", async () => {
+    closeWorkerDrawer();
     const payload = await callAppTool("app_worker_action", {
       action: "new_swarm",
       value: `蜂群 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`,
@@ -692,48 +915,155 @@ function setupEventListeners(): void {
     }
   });
 
-  // 成员卡片交互（委托事件）
+  // 看板中点击小蜜蜂作者名直达专属抽屉
+  el<HTMLDivElement>("board-list").addEventListener("click", (e) => {
+    const btn = (e.target as HTMLElement).closest<HTMLElement>("[data-open-worker]");
+    const name = btn?.dataset.openWorker;
+    if (name) {
+      openWorkerDrawer(name);
+    }
+  });
+
+  // 成员卡片交互（委托事件：打开文件 / 执行操作 / 点击卡片或按钮进入专属对话抽屉）
   el<HTMLDivElement>("roster-list").addEventListener("click", async (e) => {
-    const fileBtn = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-open-uri]");
+    const target = e.target as HTMLElement;
+    const fileBtn = target.closest<HTMLButtonElement>("[data-open-uri]");
     if (fileBtn) {
       const uri = fileBtn.dataset.openUri;
-      if (uri) {
-        try {
-          const rawApp = app as unknown as {
-            request: (
-              req: { method: string; params: Record<string, unknown> },
-              schema: unknown,
-            ) => Promise<{ isError?: boolean }>;
-          };
-          await rawApp.request(
-            {
-              method: "com.google.antigravity/toggle-aux-pane",
-              params: { tabType: "fileView", uri },
-            },
-            z.object({ isError: z.boolean().optional() }).passthrough(),
-          );
-        } catch {
-          showToast("当前视图不支持侧边栏直接打开文件");
-        }
+      if (uri) await openFileUri(uri);
+      return;
+    }
+
+    const actionBtn = target.closest<HTMLButtonElement>("[data-action]");
+    if (actionBtn) {
+      const action = actionBtn.dataset.action;
+      const workerName = actionBtn.dataset.worker;
+      if (!action || !workerName) return;
+
+      try {
+        const payload = await callAppTool("app_worker_action", {
+          action,
+          workerName,
+        });
+        if (payload) renderAll(payload);
+        showToast(`已执行 ${action} -> @${workerName}`);
+      } catch (err) {
+        showToast(`操作失败: ${err instanceof Error ? err.message : String(err)}`);
       }
       return;
     }
 
-    const actionBtn = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-action]");
-    if (!actionBtn) return;
-    const action = actionBtn.dataset.action;
-    const workerName = actionBtn.dataset.worker;
-    if (!action || !workerName) return;
+    // 避免点击下拉框或输入框误触打开抽屉
+    if (target.closest("select, input, textarea")) return;
+    const openEl = target.closest<HTMLElement>("[data-open-worker]");
+    const workerName = openEl?.dataset.openWorker;
+    if (workerName) {
+      openWorkerDrawer(workerName);
+    }
+  });
 
+  // 单成员专属抽屉交互事件
+  el<HTMLButtonElement>("btn-drawer-close").addEventListener("click", () => {
+    closeWorkerDrawer();
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && activeDrawerWorker) {
+      closeWorkerDrawer();
+    }
+  });
+
+  el<HTMLDivElement>("drawer-subtabs").addEventListener("click", (e) => {
+    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-drawer-tab]");
+    const tab = btn?.dataset.drawerTab as "chat" | "trace" | "info" | undefined;
+    if (!tab || tab === activeDrawerTab) return;
+    activeDrawerTab = tab;
+    lastDrawerBodySig = "";
+    syncDrawerSubtabs();
+    if (currentData) renderWorkerDrawer(currentData);
+  });
+
+  el<HTMLSelectElement>("drawer-model-select").addEventListener("change", async (e) => {
+    if (!activeDrawerWorker) return;
+    const targetModel = (e.target as HTMLSelectElement).value;
+    const workerName = activeDrawerWorker;
+    try {
+      const payload = await callAppTool("app_worker_action", {
+        action: "switch_model",
+        workerName,
+        model: targetModel,
+      });
+      lastDrawerControlsSig = "";
+      if (payload) renderAll(payload);
+      showToast(`已将 @${workerName} 切换为 ${targetModel}`);
+    } catch (err) {
+      showToast(`切换失败: ${err instanceof Error ? err.message : String(err)}`);
+      lastDrawerControlsSig = "";
+      void refreshState();
+    }
+  });
+
+  el<HTMLDivElement>("drawer-actions").addEventListener("click", async (e) => {
+    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-drawer-action]");
+    const action = btn?.dataset.drawerAction;
+    if (!action || !activeDrawerWorker) return;
+    const workerName = activeDrawerWorker;
     try {
       const payload = await callAppTool("app_worker_action", {
         action,
         workerName,
       });
+      lastDrawerControlsSig = "";
+      if (action === "kill") {
+        closeWorkerDrawer();
+      }
       if (payload) renderAll(payload);
       showToast(`已执行 ${action} -> @${workerName}`);
     } catch (err) {
       showToast(`操作失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+
+  el<HTMLDivElement>("drawer-body").addEventListener("click", async (e) => {
+    const fileBtn = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-open-uri]");
+    if (fileBtn?.dataset.openUri) {
+      await openFileUri(fileBtn.dataset.openUri);
+    }
+  });
+
+  const submitDrawerMessage = async () => {
+    if (!activeDrawerWorker) return;
+    const input = el<HTMLTextAreaElement>("drawer-input");
+    const raw = input.value.trim();
+    if (!raw) return;
+    const workerName = activeDrawerWorker;
+    const mentionPattern = new RegExp(`(?<![a-zA-Z0-9._-])@${workerName}(?![a-zA-Z0-9_-])`, "i");
+    const content = mentionPattern.test(raw) ? raw : `@${workerName} ${raw}`;
+
+    input.disabled = true;
+    try {
+      const payload = await callAppTool("app_post_message", { content });
+      input.value = "";
+      activeDrawerTab = "chat";
+      syncDrawerSubtabs();
+      lastDrawerBodySig = "";
+      if (payload) renderAll(payload);
+      const body = el<HTMLDivElement>("drawer-body");
+      body.scrollTop = body.scrollHeight;
+      showToast(`已发送给 @${workerName}（0 Gemini Token）`);
+    } catch (err) {
+      showToast(`发送失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      input.disabled = false;
+      input.focus();
+    }
+  };
+
+  el<HTMLButtonElement>("btn-drawer-send").addEventListener("click", () => void submitDrawerMessage());
+  el<HTMLTextAreaElement>("drawer-input").addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      e.preventDefault();
+      void submitDrawerMessage();
     }
   });
 

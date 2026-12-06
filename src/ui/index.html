@@ -144,6 +144,45 @@
           </div>
         </section>
       </main>
+
+      <!-- 轻量化单成员专属对话与模型切换抽屉 -->
+      <section class="worker-drawer" id="worker-drawer" aria-hidden="true">
+        <div class="drawer-header">
+          <div class="drawer-title-row">
+            <button type="button" class="btn btn-sm" id="btn-drawer-close">← 返回</button>
+            <span class="dot" id="drawer-worker-dot"></span>
+            <strong id="drawer-worker-title">@worker</strong>
+            <span class="pill" id="drawer-worker-status">待命</span>
+          </div>
+          <span class="drawer-tokens" id="drawer-worker-tokens">Token: 0</span>
+        </div>
+
+        <div class="drawer-controls">
+          <select class="select drawer-model-select" id="drawer-model-select" title="在线切换该成员底层 dsh 模型"></select>
+          <div class="drawer-actions" id="drawer-actions"></div>
+        </div>
+
+        <div class="drawer-activity-bar" id="drawer-activity-bar">当前状态: 待命中</div>
+
+        <div class="drawer-subtabs" id="drawer-subtabs">
+          <button type="button" class="drawer-subtab active" data-drawer-tab="chat">1对1对话</button>
+          <button type="button" class="drawer-subtab" data-drawer-tab="trace" id="drawer-tab-trace">实时 Trace</button>
+          <button type="button" class="drawer-subtab" data-drawer-tab="info">简报与文件</button>
+        </div>
+
+        <div class="scroll-body drawer-body" id="drawer-body"></div>
+
+        <div class="composer">
+          <div class="composer-row">
+            <textarea
+              class="textarea drawer-textarea"
+              id="drawer-input"
+              placeholder="直接与该成员对话（自动 @它，消耗 0 Gemini Token，Ctrl+Enter 发送）"
+            ></textarea>
+            <button type="button" class="btn btn-primary" id="btn-drawer-send">发送</button>
+          </div>
+        </div>
+      </section>
     </div>
 
     <div class="toast" id="toast"></div>
