@@ -1,6 +1,6 @@
 {
   "name": "dsh-swarm",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "面向 Antigravity 的 DSH 异构蜂群 MCP App 插件",

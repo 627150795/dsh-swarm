@@ -14,17 +14,20 @@ A heterogeneous multi-model Swarm MCP plugin and interactive MCP App side-panel 
    - Every `dsh` worker receives a zero-dependency stdio MCP board bridge (`mcp__swarm__board_read`, `board_post`, `team_status`, `spawn_helper`).
    - When a worker posts `@teammate` on the shared board, the local daemon automatically wakes the target worker's persistent `dsh` session by `sessionId` to iterate or re-review—without waking the coordinator LLM.
 2. **Dual-Panel Sync: Native `Swarm` Panel + Interactive `DSH Swarm` Panel**
-   - Non-invasively mirrors swarm members, board messages, plan threads, and worker transcripts into `.system_generated/swarm/`, lighting up Antigravity's native **Overview, Board, Members, and Graph** views.
-   - Simultaneously opens the custom **`DSH Swarm` MCP App** side-panel for **full per-worker live traces**, **0-Gemini-token human `@mention` nudges**, **live model switching**, **interrupt/merge/kill controls**, and **model policy management**.
+   - Creating a swarm directly via `dsh_swarm_panel(action="new")` opens the side-panel in one step while mirroring swarm members, board messages, plan threads (auto-completing dynamically added workers), and worker transcripts into Antigravity's native **Overview, Board, Members, and Graph** views.
+   - **Click-to-Chat 1-on-1 Worker Drawer**: Click any worker card on **Roster** or any worker author on **Board** to open a lightweight 1-on-1 drawer for automatic `@worker` 0-token messaging, live traces, inline model switching, and interrupt/merge/kill controls.
 3. **Git Worktree Isolation & One-Click Merge**
    - Supports `inherit` (shared working directory for read-only reviewers), `share` (copies uncommitted changes into an isolated worktree), and `branch` (clean branch from `HEAD` for parallel coding/testing), then merges validated changes back cleanly.
 4. **Persistent Auto / Custom Per-Role Model Policy**
    - **Auto mode**: The coordinator picks the best `dsh` model for each subtask automatically.
    - **Custom mode**: Pin fixed models per role (`architect`, `coder`, `reviewer`, `tester`, `researcher`, `default`) or leave individual roles on `auto`. Saved persistently and enforced on every `add`.
-5. **Automatic `dsh-connect-workbuddy` Account-Pool Failover**
-   - Automatically inherits `desktop/cordis.patch.yml` region settings (`pool.enabled`, `memberAccountIds`) and shares live cooldown/rate-limit state in `$DSH_HOME`, enabling automatic account rotation across CLI workers when an account hits quota or rate limits.
-6. **Clean `[done]` Finish Fallback**
-   - Calling `action="finish"` automatically appends a `[done]` post for any worker whose latest board post omitted `[done]`, ensuring Antigravity's native `Swarm` board transitions cleanly to completed without false `Running` states.
+5. **Universal Provider Adaptation & Explicit Capabilities (WorkBuddy / Official API / Proxies)**
+   - Automatically inherits `dsh-connect-workbuddy` account-pool failover and other third-party provider plugin configs from `desktop/cordis.patch.yml`, enables `credentials` for official API keys, and supports custom `provider/model` identifiers directly.
+   - **Capability Badges & Swarm-Level Overrides**: Clearly displays effective thinking effort, vision/image support, and context budget on worker cards and drawers, with temporary swarm-scoped overrides (`imageOverride`, `thinkingEffort`) written only to per-worker `--patch` files without touching your desktop config.
+6. **Async Coordinator Wake, `fork` Context, Watchdog & Screenshot Mirroring**
+   - **Async Wait & Instant `@coordinator` Wake**: Supports background waits up to 3600s so the coordinator can sleep at 0 tokens and wake immediately when any worker posts `@coordinator`.
+   - **Context Forking & Rule Inheritance**: Supports `fork: "coordinator" | "<worker>"` and `contextFiles`, plus automatic `AGENTS.md` / `CLAUDE.md` discovery.
+   - **Zero-Token Watchdog, Screenshot Timeline & Clean `[done]` Fallback**: Polls every 30s to alert `@coordinator` on stalled processes, mirrors `Screenshot: <path> | <caption>` posts to `brain/` with dual-panel click-to-preview, and keeps native/custom states synchronized across restarts and `finish`.
 
 ---
 
@@ -79,7 +82,7 @@ Coordinator (Gemini) resumes
 | Monitor overall goal, hive status, and `@mention` topology | Native **`Swarm`** panel | Read-only Overview / Board / Members / Graph |
 | Inspect a worker's full reasoning & tool-call trace | **`DSH Swarm`** side-panel | Switch to **Trace** tab and select the worker |
 | Nudge a worker with **0 Gemini tokens** | **`DSH Swarm`** side-panel | Post `@coder ...` from the **Board** composer |
-| Add worker / swap model / merge / interrupt / kill | **`DSH Swarm`** side-panel | Use controls on the **Roster** tab |
+| Open 1-on-1 worker drawer / swap model / manage lifecycle | **`DSH Swarm`** side-panel | Click any worker card on **Roster** or author on **Board** |
 | Configure default Auto vs. per-role Custom models | **`DSH Swarm`** side-panel | Toggle on top chip or **Model Policy** tab |
 
 ---
@@ -158,6 +161,7 @@ node scripts/verify-e2e.mjs
 | `DSH_BIN_JS` | Explicit path to `@deepseek-ai/dsh/lib/bin.js` | Auto-detected via `PATH`, Node sibling dirs, or `npm root -g` |
 | `DSH_SWARM_ROOT` | Override plugin root directory | Auto-resolved (follows junctions/symlinks) |
 | `DSH_SWARM_DATA_DIR` | Override runtime state, worktrees, and policy directory | `<PLUGIN_ROOT>/data` |
+| `DSH_SWARM_STALL_TIMEOUT_SEC` | Watchdog silent-stall alert threshold in seconds | `300` |
 | `DSH_SWARM_VERIFY_REPO` | Temporary Git repo path for `scripts/verify-e2e.mjs` | `<os.tmpdir()>/dsh-swarm-verify` |
 
 ---
@@ -175,6 +179,7 @@ dsh-swarm/
 ├── src/
 │   ├── cli/cli.ts            # Shared-daemon CLI
 │   ├── server/
+│   │   ├── context-builder.ts # Fork context extraction & AGENTS.md/CLAUDE.md injection
 │   │   ├── daemon-client.ts  # Daemon HTTP client
 │   │   ├── dsh-catalog.ts    # dsh CLI discovery & catalog/pool reader
 │   │   ├── index.ts          # MCP Server & App resource registration
