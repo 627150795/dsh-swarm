@@ -176,8 +176,8 @@ body {
 }
 
 .btn-primary {
-  background: var(--color-background-info, #1f6feb);
-  border-color: var(--color-border-info, #388bfd);
+  background: #1f6feb;
+  border-color: #1f6feb;
   color: #ffffff;
 }
 

@@ -101,6 +101,7 @@ export class SwarmOrchestrator {
     if (loaded) {
       this.activeSwarm = loaded;
       this.swarmsCache.set(loaded.id, loaded);
+      this.reconcileStoppedNativeWorkers(loaded);
     } else {
       this.activeSwarm = createNewSwarmState({
         id: generateSwarmId(),
@@ -344,9 +345,27 @@ export class SwarmOrchestrator {
     const loaded = loadSwarmState(swarmId);
     if (loaded) {
       this.swarmsCache.set(swarmId, loaded);
+      this.reconcileStoppedNativeWorkers(loaded);
       return loaded;
     }
     return null;
+  }
+
+  /**
+   * 守护进程重启后将恢复为 stopped 但官方面板仍停留在 Working 的成员拉齐为等待/停止态。
+   */
+  private reconcileStoppedNativeWorkers(swarm: SwarmState): void {
+    const recovered = Object.values(swarm.workers).filter(
+      (w) => w.status === "stopped" && w.currentActivity.includes("上次会话已中断"),
+    );
+    if (recovered.length === 0) return;
+
+    for (const worker of recovered) {
+      worker.currentActivity = "守护进程重启，等待再次唤醒";
+      emitNativeWorkerWaiting(swarm, worker);
+    }
+    syncNativeSwarmView(swarm);
+    saveSwarmState(swarm);
   }
 
   private matchRolePreset(name: string, role?: string): RolePresetKey {
