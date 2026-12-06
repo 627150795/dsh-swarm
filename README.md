@@ -1,3 +1,5 @@
+**简体中文** | [English](./README.en.md)
+
 # DSH 蜂群 (`dsh-swarm`)
 
 面向 **Google Antigravity** 的异构多模型蜂群（Swarm）MCP 插件与交互面板，由本机 **DeepSeek Harness (`dsh`)** 驱动后台 Worker 协作。
@@ -68,6 +70,26 @@
 - **Git**：已安装并可在命令行调用（用于 `share` / `branch` Worktree 隔离）
 - **Google Antigravity**：支持插件与 MCP Apps 的桌面端
 - **DeepSeek Harness (`@deepseek-ai/dsh`)**：已全局安装 `dsh`，且在本机完成了模型登录与账号配置（如 `dsh-connect-workbuddy`）
+
+---
+
+## AI Agent 一键安装（推荐）
+
+用户可以直接把下面这段话发给 **Google Antigravity**（或任意支持终端的 AI Coding Agent），让 Agent 自动拉取、构建并自检：
+
+```text
+请帮我从 https://github.com/627150795/dsh-swarm 安装这个 Antigravity 插件：
+1. 克隆仓库到 ~/.gemini/config/plugins/dsh-swarm（Windows 如需放其他盘，请同时用 mklink /J 目录联接到 %USERPROFILE%\.gemini\config\plugins\dsh-swarm）；
+2. 进入插件目录执行 npm install 和 npm run build；
+3. 检查本机 @deepseek-ai/dsh 是否可用，并运行 node dist/cli.mjs models 确认能读出模型列表（若桌面端使用 dsh-connect-workbuddy 插件，请确认 ~/.dsh/profiles/headless 也安装了同版本插件）；
+4. 完成后引导我在 Plugins 里启用 `DSH 蜂群`（必要时提示重启 Antigravity 以加载 MCP 工具与侧边栏）。
+```
+
+Agent 将自动完成：
+1. `git clone https://github.com/627150795/dsh-swarm.git ~/.gemini/config/plugins/dsh-swarm`
+2. `npm install && npm run build`
+3. `node dist/cli.mjs models` 验证本机 `dsh` 发现与模型目录读取
+4. 提示你在 Antigravity 的 **Plugins** 页面启用 **`DSH 蜂群`**（或重启一次客户端挂载 MCP 工具）
 
 ---
 
