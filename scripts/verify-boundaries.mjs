@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -111,7 +112,7 @@ async function runGit(cwd, args) {
 }
 
 function setupMockEnvironment(testRoot) {
-  rmSync(testRoot, { recursive: true, force: true });
+  assert.ok(!existsSync(testRoot), "Use a fresh isolated test root; refusing to remove an existing path.");
   mkdirSync(testRoot, { recursive: true });
 
   const dataDir = join(testRoot, "data");
@@ -209,6 +210,20 @@ async function main() {
   emit({ type: "session", sessionId: "mock-sess-" + workerName });
   emit({ type: "status", phase: "turn_start" });
 
+  const rc=prompt.match(/\\[TEST_CLOSEOUT_REVIEW:([A-Za-z0-9+/=]+)\\]/);
+  if(rc){
+    const review=JSON.parse(Buffer.from(rc[1],"base64").toString("utf8"));
+    const bridge=spawn(process.execPath, [process.env.DSH_SWARM_TEST_BRIDGE,"--api",apiUrl,"--swarm",swarmId,"--worker",workerName,"--review-token",findFlagVal("--review-token")], {stdio:["pipe","pipe","pipe"],windowsHide:true});
+    let reply="";
+    bridge.stdout.on("data",d=>{reply+=d.toString(); if(reply.includes("\\n"))bridge.kill();});
+    const closed=new Promise((resolve,reject)=>{bridge.once("close",resolve);bridge.once("error",reject);});
+    bridge.stdin.write(JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"closeout_review",arguments:review}})+"\\n");
+    await closed;
+    const result=JSON.parse(reply.trim()).result;
+    if(!result || (!result.isError && !result.content?.[0]?.text?.includes("Review recorded")))throw Error("Unexpected review bridge reply");
+    await boardPost(result.content?.[0]?.text||"Review outcome missing");
+    return;
+  }
   if (prompt.includes("[TEST_ERROR]")) {
     emit({ type: "error", message: "模拟模型调用失败 503" });
     setTimeout(() => process.exit(2), 450);
@@ -336,6 +351,7 @@ async function main() {
     ANTIGRAVITY_SIDECAR_APP_DATA_DIR: envPaths.appDataDir,
     DSH_HOME: envPaths.dshHome,
     DSH_BIN_JS: envPaths.mockDshPath,
+    DSH_SWARM_TEST_BRIDGE: join(DIST_DIR,"worker-board-mcp.mjs"),
     DSH_SWARM_STALL_TIMEOUT_SEC: "2",
     DSH_SWARM_LOGICAL_STALL_SEC: "2",
     DSH_SWARM_WATCHDOG_INTERVAL_SEC: "1",
@@ -623,10 +639,11 @@ async function main() {
     assert.match(boardWatch1.stdout, /\[Watchdog\] @coordinator 蜂群当前全员空闲但尚未结案/);
 
     // 测试结案后不再触发 Watchdog
-    const finOut = await runCli(testEnv, { action: "finish", conversationId: convFork, content: "异常已处理完毕并结案" });
-    const finSeqMatch = /#(\d+)/.exec(finOut.stdout);
-    const finSeq = finSeqMatch ? Number(finSeqMatch[1]) : 0;
-    assert.ok(finSeq > 0, "finish 返回应包含结案消息 seq");
+    await assert.rejects(runCli(testEnv,{action:"finish",conversationId:convFork,content:"Do not call a failed run done"}),/Failed or interrupted members/);
+    await runCli(testEnv,{action:"closeout_stop",conversationId:convFork,content:"Fixture interruption"});
+    const stoppedBoard = await runCli(testEnv,["board","--conversationId",convFork,"--limit","5"]);
+    const finSeq = Number(stoppedBoard.stdout.match(/\[#(\d+)[^\n]*\[stopped\]/)?.[1]);
+    assert.ok(finSeq > 0);
     await sleep(2500);
     const boardWatch2 = await runCli(testEnv, ["board", "--conversationId", convFork, "--limit", "30"]);
     const tailWatchMatch = [...boardWatch2.stdout.matchAll(/\[#(\d+)\s+[^\]]+\]\s+([^\n]+)/g)].filter(
@@ -778,6 +795,50 @@ async function main() {
     assert.equal(recoveredTranscript[recoveredTranscript.length - 1]?.type, "GENERIC");
     recordPass("边界8-Fork_截图镜像_崩溃自愈", "fork/AGENTS.md 注入、PNG 镜像及崩溃后状态/原生 transcript 拉齐全通过");
 
+    // Boundary 9: use the actual daemon and worker MCP bridge, not a live provider.
+    const convGate="dddddddd-4444-4444-8444-444444444444";
+    const gateCli=(action, extra={})=>runCli(testEnv,{action,conversationId:convGate,...extra});
+    await gateCli("new",{title:"Gate test",workspaceRoot:envPaths.repoDir});
+    await gateCli("add",{name:"builder",role:"coder",brief:"Build fixture",workspace:"inherit"});
+    await gateCli("add",{name:"checker",role:"reviewer",brief:"Wait for pinned fixture",workspace:"inherit"});
+    await gateCli("wait",{timeoutSec:20});
+    await assert.rejects(gateCli("finish",{content:"Do not fake done from worker idle"}),/No verified candidate/);
+    const file=join(envPaths.repoDir,"fileA.txt");
+    const sha256=createHash("sha256").update(readFileSync(file)).digest("hex");
+    const acceptance={artifact:"fileA.txt",sha256,tasks:[{id:"text-qa",implementer:"builder",reviewer:"checker"}]};
+    await assert.rejects(gateCli("closeout_prepare",{acceptance:{...acceptance,tasks:[{id:"text-qa",implementer:"builder",reviewer:"builder"}]}}),/independent active member/);
+    await gateCli("closeout_prepare",{acceptance});
+    await assert.rejects(gateCli("finish"),/text-qa: no independent evidence/);
+    const review={taskId:"text-qa",revision:1,sha256,pass:true,evidence:"Read fixture and recorded output."};
+    const report=async (data)=>{
+      await gateCli("post",{content:"@checker [TEST_CLOSEOUT_REVIEW:"+Buffer.from(JSON.stringify(data)).toString("base64")+"]"});
+      await gateCli("wait",{timeoutSec:20});
+    };
+    await report({...review,sha256:"a".repeat(64)});
+    await assert.rejects(gateCli("finish"),/text-qa: no independent evidence/);
+    await report({...review,pass:false});
+    await assert.rejects(gateCli("finish"),/text-qa: failed independent review/);
+    await report(review);
+    assert.match((await gateCli("closeout_status")).stdout,/gate ready/);
+    const original=readFileSync(file);
+    writeFileSync(file,"changed candidate");
+    await assert.rejects(gateCli("finish"),/Candidate file changed/);
+    writeFileSync(file,original);
+    assert.match((await gateCli("finish",{content:"Independent evidence verified."})).stdout,/\[done\]/);
+    await gateCli("post",{content:"@builder one new rework"});
+    await gateCli("wait",{timeoutSec:20});
+    await report(review);
+    await assert.rejects(gateCli("finish"),/text-qa: no independent evidence/);
+    const stopped=await gateCli("closeout_stop",{content:"Preserve incomplete for restart."});
+    assert.match(stopped.stdout,/Stopped incomplete/);
+    const daemonV9=JSON.parse(readFileSync(daemonJsonPath,"utf8"));
+    forceKillPid(daemonV9.pid); await sleep(500);
+    assert.match((await gateCli("closeout_status")).stdout,/Closed incomplete; pin a candidate/);
+    const history=(await gateCli("board",{limit:15})).stdout;
+    assert.match(history,/\[stopped\] Incomplete/);
+    assert.ok(history.lastIndexOf("[stopped]") > history.lastIndexOf("[done]"));
+    recordPass("boundary9-closeout", "mock DSH → real stdio MCP worker → daemon; missing, self-review, wrong SHA, rejected verdict, changed artifact, rework and stopped/restart cases passed");
+
     // 读出新拉起的测试 daemon pid 以便 finally 清理
     try {
       const latestDaemon = JSON.parse(readFileSync(daemonJsonPath, "utf8"));
@@ -786,7 +847,7 @@ async function main() {
       // ignore
     }
 
-    console.log(`\n=== ALL ${results.length}/8 BOUNDARY TESTS PASSED ===`);
+    console.log(`\n=== ALL ${results.length}/9 BOUNDARY TESTS PASSED ===`);
   } finally {
     if (daemonChild?.pid) forceKillPid(daemonChild.pid);
     try {

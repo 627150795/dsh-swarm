@@ -76,6 +76,9 @@ const DSH_SWARM_INPUT_SHAPE = {
       "interrupt",
       "merge",
       "finish",
+      "closeout_prepare",
+      "closeout_status",
+      "closeout_stop",
       "policy",
       "kill",
     ])
@@ -90,6 +93,7 @@ const DSH_SWARM_INPUT_SHAPE = {
     .optional()
     .describe("传入当前对话的 Conversation ID（可将蜂群实时镜像到官方 Swarm 面板，并作为多会话隔离路由键）"),
   plan: PLAN_SCHEMA,
+  acceptance: z.object({ artifact:z.string(), sha256:z.string(), tasks:z.array(z.object({id:z.string(),implementer:z.string(),reviewer:z.string()})).min(1).max(100) }).optional().describe("Pin a candidate for closeout_prepare: project-relative file, SHA-256, and all required task IDs and independent reviewers."),
   title: z.string().optional().describe("蜂群标题（用于 new 或 title）"),
   workspaceRoot: z
     .string()

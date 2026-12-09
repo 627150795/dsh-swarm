@@ -48,7 +48,7 @@ function parseInputArgs(argv: string[]): Record<string, unknown> {
       key === "tasks" ||
       key === "plan" ||
       key === "roleModels" ||
-      key === "contextFiles"
+      key === "contextFiles" || key === "acceptance"
     ) {
       out[key] = JSON.parse(cleanJson(val));
     } else {

@@ -41,3 +41,9 @@ description: >-
    - **自动**（默认）或某角色设为 **auto**：由 Agent 根据任务复杂度自主选择最适合的 `dsh` 模型；
    - **自定义**：用户在面板或配置中为特定角色（`architect` / `coder` / `reviewer` / `tester` / `researcher` / `default`）固定了模型时，`add` 成员会自动强制采用该角色配置模型；**严禁擅自绕过**（仅当用户在当前对话明确口头要求临时换用其他模型时，才可传 `overridePolicy: true`）。
 10. **Plan Mode 提示**：在 Plan Mode（规划阶段）下，写类工具会因只读隔离暂不出现在工具列表中，进入执行阶段后即可直接调用。
+
+### 结案校验（不以面板显示为证据）
+
+- 多成员或多项计划默认要有独立复审。主控在合并并生成最终文件后调用 `closeout_prepare`：`acceptance={artifact,sha256,tasks:[{id,implementer,reviewer}]}`。artifact 是当前工作区内的相对文件路径（大产物可用记录所有文件版本的清单）；任务 ID 必须与计划一致。reviewer 必须是独立工蜂，不同时作为任何必做项的执行人。
+- 在看板 `@` 已指定的 reviewer，给出候选版本、revision、任务和标准。reviewer 应用工作台工具 `closeout_review({taskId,revision,sha256,pass,evidence})` 回传可复核证据；[done] 发帖不算复审。不需要为每次报告唤醒 Gemini。
+- `closeout_status` 会列出未通过的任务。报错、被中断、缺证据、错版本都不能 `finish`，也不会假补 [done]。提前停止用 `closeout_stop` 并说明原因，保留未完成状态。返工后重新登记候选和复核。单人单点工作可走轻量流程，但必须有工蜂真实完成报告，不能由系统自动伪造完成。

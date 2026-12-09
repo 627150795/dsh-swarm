@@ -4,6 +4,7 @@ interface CliArgs {
   api: string;
   swarm: string;
   worker: string;
+  reviewToken?: string;
 }
 
 function parseCliArgs(argv: string[]): CliArgs {
@@ -25,6 +26,7 @@ function parseCliArgs(argv: string[]): CliArgs {
     api: result.api.replace(/\/+$/, ""),
     swarm: result.swarm,
     worker: result.worker,
+    reviewToken: result["review-token"],
   };
 }
 
@@ -62,6 +64,14 @@ const TOOL_DEFINITIONS = [
       },
       required: ["content"],
       additionalProperties: false,
+    },
+  },
+  {
+    name: "closeout_review",
+    description: "As the assigned independent reviewer, record the current candidate verdict and evidence; do not use a [done] message instead.",
+    inputSchema: {
+      type:"object", additionalProperties:false, required:["taskId","revision","sha256","pass","evidence"],
+      properties:{taskId:{type:"string"},revision:{type:"integer"},sha256:{type:"string"},pass:{type:"boolean"},evidence:{type:"string"}},
     },
   },
   {
@@ -181,6 +191,12 @@ async function handleToolCall(
       }
       result = await callInternalApi(args, "/internal/board/post", {
         content: toolArgs.content,
+      });
+      break;
+    case "closeout_review":
+      result = await callInternalApi(args,"/internal/closeout/review",{
+        reviewToken:args.reviewToken,
+        review:toolArgs,
       });
       break;
     case "team_status":

@@ -1,5 +1,6 @@
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { closeoutProblems, recordCloseoutReview, registerCloseout, stopIncomplete } from "./closeout-gate.js";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { basename, dirname, join, resolve } from "node:path";
@@ -248,6 +249,7 @@ export class SwarmOrchestrator {
   private internalApiUrl = "";
   private activeSwarm: SwarmState;
   private swarmsCache = new Map<string, SwarmState>();
+  private reviewRunTokens = new Map<string, string>();
   private runningChildren = new Map<string, ChildProcess>(); // key: `${swarmId}:${workerName}`
   private workerLastEventAt = new Map<string, number>();
   private workerStallAlertCount = new Map<string, number>();
@@ -381,6 +383,7 @@ export class SwarmOrchestrator {
 
       // 2. 逻辑卡死检测（对标官方 swarm_monitor）：全员空闲但尚未结案，通知 @coordinator 介入
       for (const swarm of this.swarmsCache.values()) {
+        if (swarm.closeoutStop) continue;
         const activeWorkers = Object.values(swarm.workers).filter((w) => w.status !== "killed");
         if (activeWorkers.length === 0) continue;
         if (activeWorkers.some((w) => w.status === "working" || Boolean(w.pendingWakePrompt))) {
@@ -984,6 +987,7 @@ export class SwarmOrchestrator {
       authorModel?: string;
       content: string;
       autoWake: boolean;
+      syntheticCloseout?: boolean;
     },
   ): { message: BoardMessage; woken: string[]; skippedReason?: string } {
     const mentions = this.extractMentions(swarm, options.content, options.author);
@@ -996,6 +1000,7 @@ export class SwarmOrchestrator {
       authorModel: options.authorModel,
       content: options.content,
       mentions,
+      ...(options.syntheticCloseout ? { syntheticCloseout: true } : {}),
     };
     swarm.messages.push(message);
     if (swarm.messages.length > 300) {
@@ -1236,6 +1241,10 @@ export class SwarmOrchestrator {
       );
     }
 
+    const problems = closeoutProblems(swarm);
+    if (problems.length) throw Error("Cannot finish: " + problems.join("; "));
+
+    // Mirror Done into the native panel only after the actual gate passes.
     // 自动兜底：确保所有非 killed 成员的最后一条看板消息均以 [done] 开头，
     // 这样结案后即使主对话（coordinator）后续处于忙碌状态，官方面板也不会跳回 Running / In review。
     const donePrefixRe = /^(@[A-Za-z0-9_-]+[\s,:–—-]*)*(?:\*\*|\*|`|_)?\[done\]/i;
@@ -1255,6 +1264,7 @@ export class SwarmOrchestrator {
           authorModel: worker.model,
           content: lastMsg ? `[done] 任务已完成（详见 #${lastMsg.seq}）。` : "[done] 任务已完成。",
           autoWake: false,
+          syntheticCloseout: true,
         });
       }
     }
@@ -1409,6 +1419,7 @@ export class SwarmOrchestrator {
     swarm: SwarmState,
     worker: WorkerState,
     catalog?: DshCatalog,
+    reviewToken?: string,
   ): string {
     const patchPath = this.getWorkerPatchPath(swarm, worker);
     mkdirSync(dirname(patchPath), { recursive: true });
@@ -1420,6 +1431,7 @@ export class SwarmOrchestrator {
       "团队共享看板通过 MCP 工具 mcp__swarm__* 访问：board_read 读取历史、board_post 发帖（正文写 @成员名 或 @all 可直接唤醒队友）、team_status 查看全员状态、spawn_helper 招募助手。",
       "【严禁无故 @coordinator】正常的阶段性进度汇报与队友交接直接发看板即可（用户会在 Swarm 面板实时查看），严禁写 @coordinator 打扰沉睡中的总控；只有在真正卡死需要总控拍板、或整项任务全部完工等待最终验收时，才允许在看板中写 @coordinator。",
       "若任务涉及前端/UI/视觉产出且生成了验收截图，可在 board_post 单独一行写 `Screenshot: <图片路径> | <简短变化说明>`，系统会自动同步到官方 Overview 与面板预览。",
+      "若被指定为独立 reviewer，从看板确认任务 ID、候选 SHA 和 revision，验完通过 mcp__swarm__closeout_review 交结论及证据；[done] 不能代替回执。",
       "务必在完成阶段性工作或最终结论后调用 mcp__swarm__board_post，不要只把关键交付写在普通输出里；当所有工作彻底完结且无需他人接力时，最终帖建议以 `[done] ` 开头并避免无关 `@` 队友。",
     ];
     if (worker.inheritedContext) {
@@ -1539,6 +1551,7 @@ export class SwarmOrchestrator {
                 swarm.id,
                 "--worker",
                 worker.name,
+                ...(reviewToken ? ["--review-token", reviewToken] : []),
               ],
             },
           },
@@ -1608,6 +1621,11 @@ export class SwarmOrchestrator {
       return;
     }
 
+    // A new implementation/rework invalidates prior signoff, even if the file is not rebuilt yet.
+    if (swarm.closeout && (swarm.closeoutStop || worker.role.trim().toLowerCase() !== "reviewer")) {
+      swarm.closeout = { ...swarm.closeout, revision: swarm.closeout.revision + 1, reviews: {} };
+    }
+    delete swarm.closeoutStop;
     worker.status = "working";
     worker.lastError = undefined;
     worker.currentActivity = `正在启动 (${worker.model})...`;
@@ -1618,6 +1636,7 @@ export class SwarmOrchestrator {
     saveSwarmState(swarm);
 
     this.spawnDshWorker(swarm, worker, prompt).catch((err) => {
+      this.reviewRunTokens.delete(key);
       worker.status = "error";
       worker.lastError = err instanceof Error ? err.message : String(err);
       worker.currentActivity = `异常: ${worker.lastError}`;
@@ -1649,7 +1668,10 @@ export class SwarmOrchestrator {
   ): Promise<void> {
     await this.ensureStarted();
     const catalog = await this.getCatalog();
-    const patchPath = this.writeWorkerPatchFile(swarm, worker, catalog);
+    const reviewKey = swarm.id + ":" + worker.name;
+    const reviewToken = randomUUID();
+    const patchPath = this.writeWorkerPatchFile(swarm, worker, catalog, reviewToken);
+    this.reviewRunTokens.set(reviewKey, reviewToken);
 
     const args = [
       catalog.dshBinPath,
@@ -1790,6 +1812,7 @@ export class SwarmOrchestrator {
     });
 
     this.runningChildren.delete(key);
+    this.reviewRunTokens.delete(key);
     this.workerLastEventAt.delete(key);
     this.workerStallAlertCount.delete(key);
     this.workerLastStallAlertAt.delete(key);
@@ -1936,6 +1959,8 @@ export class SwarmOrchestrator {
         maxAutoWakes: swarm.maxAutoWakes,
         autoWakeCount: swarm.autoWakeCount,
         nextSeq: swarm.nextSeq,
+        closeout: swarm.closeout,
+        closeoutStop: swarm.closeoutStop,
       },
       workers,
       messages: swarm.messages.slice(-100),
@@ -2255,6 +2280,32 @@ export class SwarmOrchestrator {
         summaryText = `已解散 @${w.name} 并清理其隔离工作区。`;
         break;
       }
+      case "closeout_prepare": {
+        const gate = registerCloseout(targetSwarm, args.acceptance);
+        this.appendMessage(targetSwarm, {
+          author: "coordinator", authorKind: "coordinator", autoWake: false,
+          content: "Candidate pinned for independent review: " + gate.artifact + " SHA-256 " + gate.sha256 +
+            "; revision " + gate.revision + "; tasks: " + gate.tasks.map(t => t.id + " -> @" + t.reviewer).join(", "),
+        });
+        saveSwarmState(targetSwarm);
+        summaryText = "Candidate registered: " + gate.sha256 + ", review revision " + gate.revision;
+        break;
+      }
+      case "closeout_status": {
+        const problems = closeoutProblems(targetSwarm);
+        summaryText = problems.length ? "Not ready: " + problems.join("; ") : "Closeout gate ready.";
+        break;
+      }
+      case "closeout_stop": {
+        stopIncomplete(targetSwarm, args.content);
+        this.appendMessage(targetSwarm, {
+          author: "coordinator", authorKind: "coordinator", autoWake: false,
+          content: "[stopped] Incomplete: " + targetSwarm.closeoutStop?.reason,
+        });
+        saveSwarmState(targetSwarm);
+        summaryText = "Stopped incomplete; not marked Done.";
+        break;
+      }
       case "finish": {
         const content = typeof args.content === "string" ? args.content : undefined;
         const fin = this.finishSwarm(content, targetSwarm.id);
@@ -2521,6 +2572,26 @@ export class SwarmOrchestrator {
               )
               .join("\n\n");
       json(200, { ok: true, text: formatted });
+      return;
+    }
+
+    if (req.url === "/internal/closeout/review") {
+      const token = this.reviewRunTokens.get(swarm.id + ":" + workerName);
+      if (!token || body.reviewToken !== token) {
+        json(403, { ok: false, error: "Review must come from the assigned running worker's bridge." });
+        return;
+      }
+      try {
+        const {id,receipt}=recordCloseoutReview(swarm,workerName,body.review);
+        this.appendMessage(swarm,{
+          author:workerName,authorKind:"worker",autoWake:false,
+          content:"[review] " + id + ": " + (receipt.pass ? "pass" : "fail") + " | " + receipt.evidence,
+        });
+        saveSwarmState(swarm);
+        json(200,{ok:true,text:"Review recorded: "+id});
+      } catch(e) {
+        json(400,{ok:false,error:e instanceof Error ? e.message : String(e)});
+      }
       return;
     }
 

@@ -1,3 +1,5 @@
+import type { CloseoutGate } from "./closeout-gate.js";
+
 export type WorkspaceMode = "inherit" | "share" | "branch";
 
 export type WorkerStatus = "waiting" | "working" | "stopped" | "error" | "killed";
@@ -108,6 +110,7 @@ export interface BoardMessage {
   authorModel?: string;
   content: string;
   mentions: string[];
+  syntheticCloseout?: boolean;
 }
 
 export interface SwarmState {
@@ -117,6 +120,8 @@ export interface SwarmState {
   conversationId?: string;
   lastSyncedBoardSeq?: number;
   plan?: SwarmPlan;
+  closeout?: CloseoutGate;
+  closeoutStop?: { reason: string; at: number };
   createdAt: number;
   updatedAt: number;
   maxAutoWakes: number;
