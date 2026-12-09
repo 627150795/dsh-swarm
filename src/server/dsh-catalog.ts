@@ -38,7 +38,10 @@ export async function resolveDshBinPath(): Promise<string> {
   // 1. 尝试从 PATH 中寻找 dsh 可执行文件定位其同级 node_modules/@deepseek-ai/dsh/lib/bin.js
   try {
     const cmd = process.platform === "win32" ? "where.exe" : "which";
-    const { stdout } = await execFileAsync(cmd, ["dsh"], { timeout: 5000 });
+    const { stdout } = await execFileAsync(cmd, ["dsh"], {
+      timeout: 5000,
+      windowsHide: true,
+    });
     const firstLine = stdout
       .split(/\r?\n/)
       .map((line) => line.trim())
@@ -77,6 +80,7 @@ export async function resolveDshBinPath(): Promise<string> {
     const { stdout } = await execFileAsync(npmCmd, ["root", "-g"], {
       timeout: 5000,
       shell: process.platform === "win32",
+      windowsHide: true,
     });
     const globalRoot = stdout.trim();
     if (globalRoot) {
@@ -173,6 +177,7 @@ export async function loadDshCatalog(forceRefresh = false): Promise<DshCatalog> 
       },
       maxBuffer: 8 * 1024 * 1024,
       timeout: 20_000,
+      windowsHide: true,
     },
   );
 

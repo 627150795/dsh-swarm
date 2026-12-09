@@ -105,6 +105,7 @@ async function runGit(cwd, args) {
   const { stdout, stderr } = await execFileAsync("git", args, {
     cwd,
     maxBuffer: 8 * 1024 * 1024,
+    windowsHide: true,
   });
   return { stdout: stdout.trim(), stderr: stderr.trim() };
 }
@@ -466,6 +467,12 @@ async function main() {
     assert.ok(boardJsonlLines.some((x) => x.text.includes("中文版更新")));
     assert.equal(boardJsonlLines[boardJsonlLines.length - 1].agent, "coordinator");
     assert.ok(boardJsonlLines[boardJsonlLines.length - 1].text.startsWith("[done]"));
+    const nativeMembersA = JSON.parse(readFileSync(join(nativeSwarmDirA, "members.json"), "utf8"));
+    const headSeqA = seqs[seqs.length - 1];
+    assert.equal(nativeMembersA.members.coordinator.wake_mode, "working", "coordinator.wake_mode 必须保持为 working 防止宿主误推通知");
+    assert.equal(nativeMembersA.members.coordinator.last_nudged_seq, headSeqA, "coordinator.last_nudged_seq 必须拉齐 headSeq 防止重复唤醒");
+    assert.equal(nativeMembersA.members.coordinator.wait_since, headSeqA, "coordinator.wait_since 必须拉齐 headSeq");
+    assert.equal(nativeMembersA.members.coordinator.last_park_blocked_seq, headSeqA, "coordinator.last_park_blocked_seq 必须拉齐 headSeq");
     recordPass("边界3-二次返工与原生零重复", `两轮 finish->post->finish 闭环通过，board.jsonl 共 ${seqs.length} 条严格递增无重复`);
 
     // ---------------------------------------------------------

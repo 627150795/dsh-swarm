@@ -202,42 +202,7 @@ export function syncNativeSwarmView(
 
   const headSeq = swarm.messages.length > 0 ? swarm.messages[swarm.messages.length - 1].seq : 0;
 
-  // 1. 写入 members.json（所有业务成员 role 固定为 "worker" 以便官方 UI 纳入计数与拓扑图）
-  const members: Record<string, unknown> = {
-    coordinator: {
-      conversation_id: convId,
-      model: "coordinator",
-      role: "coordinator",
-      wake_mode: "mentions",
-      last_read_seq: headSeq,
-      killed: false,
-    },
-  };
-
-  for (const worker of Object.values(swarm.workers)) {
-    if (!worker.nativeConvId) {
-      worker.nativeConvId = deterministicWorkerUuid(swarm.id, worker.name);
-    }
-    members[worker.name] = {
-      conversation_id: worker.nativeConvId,
-      model: worker.model,
-      role: "worker",
-      wake_mode: "mentions",
-      last_read_seq: worker.lastReadSeq ?? 0,
-      killed: worker.status === "killed",
-    };
-  }
-
-  atomicWriteText(
-    join(swarmDir, "members.json"),
-    JSON.stringify({ title: swarm.title, members }, null, 2),
-  );
-
-  // 2. 写入 plan.json（点亮官方 Overview 标签页并自动补齐动态新增成员）
-  const planObj = buildEffectivePlan(swarm);
-  atomicWriteText(join(swarmDir, "plan.json"), JSON.stringify(planObj, null, 2));
-
-  // 3. 追加写入 board.jsonl（严格只追加新行以兼容官方 readBoardCached 的 inode/offset 缓存）
+  // 1. 先写入/追加 board.jsonl（严格只追加新行以兼容官方 readBoardCached 的 inode/offset 缓存，避免先写 members.json 产生竞态）
   const boardPath = join(swarmDir, "board.jsonl");
   if (forceFullBoard) {
     const allLines = swarm.messages
@@ -252,31 +217,71 @@ export function syncNativeSwarmView(
       .join("\n");
     writeFileSync(boardPath, allLines ? `${allLines}\n` : "", "utf8");
     swarm.lastSyncedBoardSeq = headSeq;
-    return;
+  } else {
+    const lastSeq = swarm.lastSyncedBoardSeq ?? 0;
+    const fresh = swarm.messages.filter((m) => m.seq > lastSeq);
+    if (fresh.length > 0 || !existsSync(boardPath)) {
+      const lines = fresh
+        .map((m) =>
+          JSON.stringify({
+            seq: m.seq,
+            agent: m.author === "human" ? "coordinator" : m.author,
+            text: rewriteBoardMessageScreenshots(swarm, m, appData),
+            time: formatLocalTime(m.ts),
+          }),
+        )
+        .join("\n");
+      if (lines) {
+        appendFileSync(boardPath, `${lines}\n`, "utf8");
+      } else if (!existsSync(boardPath)) {
+        writeFileSync(boardPath, "", "utf8");
+      }
+      if (fresh.length > 0) {
+        swarm.lastSyncedBoardSeq = fresh[fresh.length - 1].seq;
+      }
+    }
   }
 
-  const lastSeq = swarm.lastSyncedBoardSeq ?? 0;
-  const fresh = swarm.messages.filter((m) => m.seq > lastSeq);
-  if (fresh.length > 0 || !existsSync(boardPath)) {
-    const lines = fresh
-      .map((m) =>
-        JSON.stringify({
-          seq: m.seq,
-          agent: m.author === "human" ? "coordinator" : m.author,
-          text: rewriteBoardMessageScreenshots(swarm, m, appData),
-          time: formatLocalTime(m.ts),
-        }),
-      )
-      .join("\n");
-    if (lines) {
-      appendFileSync(boardPath, `${lines}\n`, "utf8");
-    } else if (!existsSync(boardPath)) {
-      writeFileSync(boardPath, "", "utf8");
+  // 2. 写入 plan.json（点亮官方 Overview 标签页并自动补齐动态新增成员）
+  const planObj = buildEffectivePlan(swarm);
+  atomicWriteText(join(swarmDir, "plan.json"), JSON.stringify(planObj, null, 2));
+
+  // 3. 最后原子写入 members.json（coordinator 设为 working 且游标对齐 headSeq，防止官方宿主重复 nudge 唤醒主控）
+  const members: Record<string, unknown> = {
+    coordinator: {
+      conversation_id: convId,
+      model: "coordinator",
+      role: "coordinator",
+      wake_mode: "working",
+      wait_since: headSeq,
+      last_read_seq: headSeq,
+      last_nudged_seq: headSeq,
+      last_park_blocked_seq: headSeq,
+      killed: false,
+    },
+  };
+
+  for (const worker of Object.values(swarm.workers)) {
+    if (!worker.nativeConvId) {
+      worker.nativeConvId = deterministicWorkerUuid(swarm.id, worker.name);
     }
-    if (fresh.length > 0) {
-      swarm.lastSyncedBoardSeq = fresh[fresh.length - 1].seq;
-    }
+    members[worker.name] = {
+      conversation_id: worker.nativeConvId,
+      model: worker.model,
+      role: "worker",
+      wake_mode: "mentions",
+      wait_since: headSeq,
+      last_read_seq: worker.lastReadSeq ?? 0,
+      last_nudged_seq: headSeq,
+      last_park_blocked_seq: 0,
+      killed: worker.status === "killed",
+    };
   }
+
+  atomicWriteText(
+    join(swarmDir, "members.json"),
+    JSON.stringify({ title: swarm.title, members }, null, 2),
+  );
 }
 
 function appendTranscriptRecord(

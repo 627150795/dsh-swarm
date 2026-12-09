@@ -16,6 +16,7 @@ async function runGit(
     cwd,
     maxBuffer: 16 * 1024 * 1024,
     timeout: 30_000,
+    windowsHide: true,
   });
 }
 
@@ -93,7 +94,7 @@ export async function prepareWorkspace(
           const child = execFile(
             "git",
             ["apply", "--allow-empty", "--whitespace=nowarn", "-"],
-            { cwd: worktreePath, maxBuffer: 16 * 1024 * 1024 },
+            { cwd: worktreePath, maxBuffer: 16 * 1024 * 1024, windowsHide: true },
             (err) => {
               if (err) rejectApply(err);
               else resolveApply();
@@ -206,7 +207,7 @@ async function applyPatchWithFallback(
       const child = execFile(
         "git",
         ["apply", "--whitespace=nowarn", ...extraArgs, "-"],
-        { cwd: repoTop, maxBuffer: 16 * 1024 * 1024 },
+        { cwd: repoTop, maxBuffer: 16 * 1024 * 1024, windowsHide: true },
         (err, _stdout, stderr) => {
           if (err) {
             const detail = stderr?.trim() || err.message;

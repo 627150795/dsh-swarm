@@ -2,7 +2,7 @@ import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import yaml from "js-yaml";
 import {
@@ -77,6 +77,127 @@ function clampTrace(trace: TraceEntry[]): void {
   if (trace.length > 50) {
     trace.splice(0, trace.length - 50);
   }
+}
+
+function clipInlineText(raw: string, maxLen: number): string {
+  const clean = raw.replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  return clean.length > maxLen ? `${clean.slice(0, maxLen - 1).trimEnd()}…` : clean;
+}
+
+function pickStringField(
+  obj: Record<string, unknown> | undefined,
+  keys: readonly string[],
+): string {
+  if (!obj) return "";
+  for (const k of keys) {
+    const v = obj[k];
+    if (typeof v === "string" && v.trim()) {
+      return v.trim();
+    }
+  }
+  return "";
+}
+
+/**
+ * 纯本地提炼工具调用参数为可读中文动作摘要，零额外 Token 消耗。
+ */
+function formatToolActivitySummary(tool: string, input: unknown): string {
+  const obj =
+    input && typeof input === "object" && !Array.isArray(input)
+      ? (input as Record<string, unknown>)
+      : undefined;
+
+  const rawPath = pickStringField(obj, [
+    "file_path",
+    "filePath",
+    "path",
+    "target_file",
+    "Path",
+    "AbsolutePath",
+    "TargetFile",
+  ]);
+  const fileLabel = rawPath ? basename(rawPath.replace(/[\\/]+$/, "")) || rawPath : "";
+  const cmdText = clipInlineText(
+    pickStringField(obj, ["command", "cmd", "CommandLine", "script"]),
+    56,
+  );
+  const queryText = clipInlineText(
+    pickStringField(obj, ["pattern", "query", "regex", "glob"]),
+    40,
+  );
+
+  const normalized = tool.toLowerCase();
+  let summary = "";
+
+  if (normalized === "edit" || normalized === "edit_file" || normalized === "replace") {
+    summary = fileLabel ? `编辑 ${fileLabel}` : "编辑文件";
+  } else if (normalized === "write" || normalized === "write_file") {
+    summary = fileLabel ? `写入 ${fileLabel}` : "写入文件";
+  } else if (normalized === "read" || normalized === "read_file") {
+    summary = fileLabel ? `读取 ${fileLabel}` : "读取文件";
+  } else if (normalized === "read_image" || normalized === "view_image") {
+    summary = fileLabel ? `看图 ${fileLabel}` : "查看图片";
+  } else if (
+    normalized === "pwsh" ||
+    normalized === "powershell" ||
+    normalized === "bash" ||
+    normalized === "sh" ||
+    normalized === "shell" ||
+    normalized === "run_command"
+  ) {
+    summary = cmdText ? `执行 ${cmdText}` : "执行命令";
+  } else if (
+    normalized === "grep" ||
+    normalized === "ripgrep" ||
+    normalized === "search" ||
+    normalized === "glob" ||
+    normalized === "find"
+  ) {
+    const target = queryText || fileLabel;
+    summary = target ? `搜索 ${target}` : "检索代码";
+  } else if (normalized === "mcp__swarm__board_post") {
+    const postSnippet = clipInlineText(
+      pickStringField(obj, ["content", "text"]),
+      44,
+    );
+    summary = postSnippet ? `看板发帖: ${postSnippet}` : "看板发帖";
+  } else if (normalized === "mcp__swarm__board_read") {
+    summary = "读取看板消息";
+  } else if (normalized === "mcp__swarm__team_status") {
+    summary = "查看团队状态";
+  } else if (normalized === "mcp__swarm__spawn_helper") {
+    const helperName = pickStringField(obj, ["name"]);
+    summary = helperName ? `招募助手 ${helperName}` : "招募助手";
+  } else {
+    const detail = fileLabel || cmdText || queryText;
+    summary = detail ? `${tool}: ${detail}` : tool;
+  }
+
+  return clipInlineText(summary, 80) || tool;
+}
+
+/**
+ * 纯本地提取推理思考首句或标题，供官方与自研看板展示实时思维进度。
+ */
+function extractThinkingSnippet(text: string, model: string): string {
+  const headingMatch = /\*\*([^*\n]{3,60})\*\*/.exec(text);
+  if (headingMatch?.[1]) {
+    const heading = clipInlineText(headingMatch[1], 56);
+    if (heading) return heading;
+  }
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    const cleaned = rawLine
+      .replace(/^\s*(?:[#>*+-]+|\d+[.)、])\s*/, "")
+      .replace(/[`*]/g, "");
+    const candidate = clipInlineText(cleaned, 56);
+    if (candidate.length >= 4) {
+      return candidate;
+    }
+  }
+
+  return `正在用 ${model} 推理`;
 }
 
 /**
@@ -1604,16 +1725,16 @@ export class SwarmOrchestrator {
           saveSwarmState(swarm);
         }
       } else if (evType === "thinking" && typeof ev.text === "string") {
-        worker.currentActivity = "深度推理中...";
+        const snippet = extractThinkingSnippet(ev.text, worker.model);
+        worker.currentActivity = `思考: ${snippet}`;
         this.pushTrace(worker, "thinking", "推理思考", ev.text);
         const now = Date.now();
         if (now - lastThinkingEmitAt > 2000) {
           lastThinkingEmitAt = now;
-          const headingMatch = /\*\*([^*\n]{3,60})\*\*/.exec(ev.text);
           emitNativeWorkerActivity(swarm, worker, {
             toolName: "dsh_thinking",
-            summary: headingMatch ? headingMatch[1] : `正在用 ${worker.model} 推理`,
-            thinkingHeading: headingMatch ? headingMatch[1] : `Thinking (${worker.model})`,
+            summary: snippet,
+            thinkingHeading: snippet,
           });
         }
       } else if (evType === "text" && typeof ev.text === "string") {
@@ -1621,13 +1742,14 @@ export class SwarmOrchestrator {
         this.pushTrace(worker, "text", "输出文本", ev.text);
       } else if (evType === "tool_call") {
         const tool = typeof ev.tool === "string" ? ev.tool : "unknown";
-        worker.currentActivity = `调用工具: ${tool}`;
+        const detail = formatToolActivitySummary(tool, ev.input);
+        worker.currentActivity = detail;
         if (tool.includes("board_post")) {
           postedDuringRun = true;
         }
         emitNativeWorkerActivity(swarm, worker, {
           toolName: tool,
-          summary: `${worker.model}: ${tool}`,
+          summary: `${worker.model} · ${detail}`,
         });
         this.pushTrace(
           worker,
