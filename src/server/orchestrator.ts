@@ -64,7 +64,16 @@ import {
 export { DAEMON_INFO_PATH };
 
 const WORKER_NAME_REGEX = /^[a-z0-9][a-z0-9_-]{0,23}$/;
-const MENTION_REGEX = /(?<![a-zA-Z0-9._-])@([a-z0-9][a-z0-9_-]{0,23})/gi;
+const MENTION_REGEX = /(?<![a-zA-Z0-9._-])[@＠]([a-z0-9][a-z0-9_-]{0,23})/gi;
+
+function isBlockingWaitTool(tool: string): boolean {
+  const normalized = tool.trim().toLowerCase();
+  return (
+    normalized === "wait_agent" ||
+    normalized.endsWith("__wait_agent") ||
+    normalized.endsWith("/wait_agent")
+  );
+}
 
 function resolveWorkerBridgePath(): string {
   return resolveDistFile("worker-board-mcp.mjs").replace(/\\/g, "/");
@@ -254,6 +263,8 @@ export class SwarmOrchestrator {
   private workerLastEventAt = new Map<string, number>();
   private workerStallAlertCount = new Map<string, number>();
   private workerLastStallAlertAt = new Map<string, number>();
+  private workerBlockingWaitTool = new Map<string, string>();
+  private wakePreemptedKeys = new Set<string>();
   private swarmLogicalStallAlertedSeq = new Map<string, number>();
   private swarmLastErrorAlertAt = new Map<string, number>();
   private watchdogTimer: NodeJS.Timeout | null = null;
@@ -490,6 +501,8 @@ export class SwarmOrchestrator {
       killProcessTree(child);
     }
     this.runningChildren.clear();
+    this.workerBlockingWaitTool.clear();
+    this.wakePreemptedKeys.clear();
     if (this.httpServer) {
       await new Promise<void>((resolveClose) => {
         this.httpServer?.close(() => resolveClose());
@@ -920,7 +933,7 @@ export class SwarmOrchestrator {
       "1. 你可以先调用 mcp__swarm__team_status 和 mcp__swarm__board_read 查看当前团队和看板上下文。",
       "2. 在工作目录中完成调研、编码或审查工作。",
       "3. 完成后，**必须**调用 mcp__swarm__board_post 把你的结论、改动的路径或审查意见发布到共享看板。",
-      "4. 若需要其他队友接力或审查，在 board_post 正文中写 `@<成员名>`（或 `@all`），系统会自动唤醒对方继续处理，无需向人类确认。",
+      "4. 若需要其他队友接力或审查，在 board_post 正文中写 `@<成员名>`（或 `@all`），系统会自动唤醒对方继续处理，无需向人类确认；**发帖 @对方 后请立即结束本轮回到待命状态**，严禁调用 wait_agent、spawn_teammate、team_task_* 或 send_message 原地等待队友（系统会在对方 @你 时自动唤醒你开启下一轮）。",
       "5. 若你的任务已彻底完成且无需他人继续处理，建议最终帖正文以 `[done] ` 开头，且不要在正文中无关地书写 `@队友名`（以免触发多余的自动唤醒）。",
     ].join("\n");
 
@@ -974,6 +987,11 @@ export class SwarmOrchestrator {
         mentioned.add("coordinator");
       } else if (activeNames.has(target) && target !== author) {
         mentioned.add(target);
+      } else {
+        const trimmed = target.replace(/[-_]+$/, "");
+        if (trimmed && activeNames.has(trimmed) && trimmed !== author) {
+          mentioned.add(trimmed);
+        }
       }
     }
     return [...mentioned];
@@ -1029,7 +1047,7 @@ export class SwarmOrchestrator {
           "",
           options.content,
           "",
-          "请先调用 mcp__swarm__board_read 查看完整上下文（如有必要），处理完成后通过 mcp__swarm__board_post 回复你的结果；若需他人继续处理，请在正文 @对方名字。",
+          "请先调用 mcp__swarm__board_read 查看完整上下文（如有必要），处理完成后通过 mcp__swarm__board_post 回复你的结果；若需他人继续处理，请在正文 @对方名字 并立即结束本轮回到待命（严禁调用 wait_agent 等工具原地等待）。",
         ].join("\n");
 
         this.triggerWorkerRun(swarm, target, wakePrompt);
@@ -1146,6 +1164,8 @@ export class SwarmOrchestrator {
     const key = `${swarm.id}:${worker.name}`;
     const child = this.runningChildren.get(key);
     worker.pendingWakePrompt = undefined;
+    this.workerBlockingWaitTool.delete(key);
+    this.wakePreemptedKeys.delete(key);
     if (child) {
       killProcessTree(child);
       this.runningChildren.delete(key);
@@ -1429,6 +1449,7 @@ export class SwarmOrchestrator {
       `你是 Antigravity DSH 蜂群「${swarm.title}」中的专业成员 @${worker.name}（角色：${worker.role}）。`,
       `当前工作目录：${worker.workspaceDir}。`,
       "团队共享看板通过 MCP 工具 mcp__swarm__* 访问：board_read 读取历史、board_post 发帖（正文写 @成员名 或 @all 可直接唤醒队友）、team_status 查看全员状态、spawn_helper 招募助手。",
+      "【协作方式铁律】蜂群成员之间只能通过共享看板 mcp__swarm__board_post（写 `@成员名`）和 mcp__swarm__board_read 异步接力协作；**严禁调用** DSH 内置的 `wait_agent`、`spawn_teammate`、`team_task_*` 或 `send_message` 等待或联系队友！发帖 `@对方` 后必须立即结束本轮回到待命状态，对方 `@你` 时系统会自动唤醒你进入下一轮。",
       "【严禁无故 @coordinator】正常的阶段性进度汇报与队友交接直接发看板即可（用户会在 Swarm 面板实时查看），严禁写 @coordinator 打扰沉睡中的总控；只有在真正卡死需要总控拍板、或整项任务全部完工等待最终验收时，才允许在看板中写 @coordinator。",
       "若任务涉及前端/UI/视觉产出且生成了验收截图，可在 board_post 单独一行写 `Screenshot: <图片路径> | <简短变化说明>`，系统会自动同步到官方 Overview 与面板预览。",
       "若被指定为独立 reviewer，从看板确认任务 ID、候选 SHA 和 revision，验完通过 mcp__swarm__closeout_review 交结论及证据；[done] 不能代替回执。",
@@ -1519,6 +1540,14 @@ export class SwarmOrchestrator {
       });
     }
 
+    // 禁用冲突的 DSH 内部实验性 agent-team 插件，避免模型误用 wait_agent 阻塞外部蜂群共享看板协作
+    for (const conflictId of catalog?.conflictingTeamPluginIds ?? []) {
+      providerOverrideEntries.push({
+        id: conflictId,
+        disabled: true,
+      });
+    }
+
     const patchDoc: Array<Record<string, unknown>> = [
       ...providerOverrideEntries,
       {
@@ -1605,6 +1634,27 @@ export class SwarmOrchestrator {
     };
   }
 
+  private preemptBlockingWaitForWake(
+    swarm: SwarmState,
+    worker: WorkerState,
+    key: string,
+  ): boolean {
+    const waitTool = this.workerBlockingWaitTool.get(key);
+    const child = this.runningChildren.get(key);
+    if (!waitTool || !child || !worker.pendingWakePrompt) {
+      return false;
+    }
+    this.wakePreemptedKeys.add(key);
+    this.workerBlockingWaitTool.delete(key);
+    this.pushTrace(
+      worker,
+      "system",
+      `检测到成员阻塞在 ${waitTool} 且收到新 @消息，自动中断等待并立即唤醒`,
+    );
+    killProcessTree(child);
+    return true;
+  }
+
   private triggerWorkerRun(
     swarm: SwarmState,
     worker: WorkerState,
@@ -1617,6 +1667,7 @@ export class SwarmOrchestrator {
         : prompt;
       worker.currentActivity = "有新 @消息排队，等待当前轮次完成";
       worker.updatedAt = Date.now();
+      this.preemptBlockingWaitForWake(swarm, worker, key);
       saveSwarmState(swarm);
       return;
     }
@@ -1779,11 +1830,19 @@ export class SwarmOrchestrator {
           `调用工具 ${tool}`,
           ev.input ? JSON.stringify(ev.input) : undefined,
         );
+        if (isBlockingWaitTool(tool)) {
+          this.workerBlockingWaitTool.set(key, tool);
+          if (worker.pendingWakePrompt) {
+            this.preemptBlockingWaitForWake(swarm, worker, key);
+          }
+        }
       } else if (evType === "tool_result") {
+        this.workerBlockingWaitTool.delete(key);
         const status = typeof ev.status === "string" ? ev.status : "completed";
         const resultStr = typeof ev.result === "string" ? ev.result : "";
         this.pushTrace(worker, "tool_result", `工具返回 (${status})`, resultStr);
       } else if (evType === "final" && typeof ev.text === "string") {
+        this.workerBlockingWaitTool.delete(key);
         finalText = ev.text;
         this.pushTrace(worker, "final", "本轮输出完成", ev.text);
       } else if (evType === "error" && typeof ev.message === "string") {
@@ -1816,6 +1875,8 @@ export class SwarmOrchestrator {
     this.workerLastEventAt.delete(key);
     this.workerStallAlertCount.delete(key);
     this.workerLastStallAlertAt.delete(key);
+    this.workerBlockingWaitTool.delete(key);
+    const wasWakePreempted = this.wakePreemptedKeys.delete(key);
 
     // 如果已经被手动 kill 或中断并清空状态，尊重当前状态
     if (worker.status === "killed") {
@@ -1831,7 +1892,16 @@ export class SwarmOrchestrator {
         (m) => m.seq >= startSeqBeforeRun && m.author === worker.name,
       );
 
-    if (exitCode === 0) {
+    if (wasWakePreempted) {
+      worker.status = "waiting";
+      worker.currentActivity = "已中断无效等待，准备处理新 @消息...";
+      emitNativeWorkerWaiting(swarm, worker);
+      syncNativeSwarmView(swarm);
+    } else if (exitCode === 0) {
+      worker.status = "waiting";
+      worker.currentActivity = "待命中（已完成本轮）";
+      emitNativeWorkerWaiting(swarm, worker);
+      syncNativeSwarmView(swarm);
       if (!postedInBoard && finalText.trim()) {
         // 兜底：若模型忘了调 board_post，把其 finalText 同步到看板，并允许正文里的 @mention 生效
         this.appendMessage(swarm, {
@@ -1842,10 +1912,6 @@ export class SwarmOrchestrator {
           autoWake: true,
         });
       }
-      worker.status = "waiting";
-      worker.currentActivity = "待命中（已完成本轮）";
-      emitNativeWorkerWaiting(swarm, worker);
-      syncNativeSwarmView(swarm);
     } else if (worker.status === "working") {
       // 如果仍然处于 working 且退出码非 0，则标记 error
       worker.status = "error";

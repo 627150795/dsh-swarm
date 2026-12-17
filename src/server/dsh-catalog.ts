@@ -188,12 +188,21 @@ export async function loadDshCatalog(forceRefresh = false): Promise<DshCatalog> 
   let rawWorkbuddyConfig: Record<string, unknown> | undefined;
   const desktopPluginConfigs: Record<string, Record<string, unknown>> = {};
   const headlessPluginIds = new Set<string>();
+  const conflictingTeamPluginIds = new Set<string>();
   const models: DshModelInfo[] = [];
   const seenIds = new Set<string>();
 
   for (const entry of entries) {
     if (entry.id) {
       headlessPluginIds.add(entry.id);
+      if (
+        entry.id === "tool-agent-team" ||
+        entry.id === "agent-team" ||
+        entry.name === "@deepseek-ai/dsh-experimental-tool-agent-team" ||
+        entry.name === "@deepseek-ai/dsh-experimental-agent-team"
+      ) {
+        conflictingTeamPluginIds.add(entry.id);
+      }
     }
     if (entry.id === "agent-default-model" && entry.config) {
       if (typeof entry.config.provider === "string") {
@@ -449,6 +458,8 @@ export async function loadDshCatalog(forceRefresh = false): Promise<DshCatalog> 
     rawWorkbuddyConfig,
     desktopPluginConfigs:
       Object.keys(desktopPluginConfigs).length > 0 ? desktopPluginConfigs : undefined,
+    conflictingTeamPluginIds:
+      conflictingTeamPluginIds.size > 0 ? [...conflictingTeamPluginIds] : undefined,
     refreshedAt: Date.now(),
   };
 

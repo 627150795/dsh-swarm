@@ -31,6 +31,7 @@ export interface DshCatalog {
   models: DshModelInfo[];
   rawWorkbuddyConfig?: Record<string, unknown>;
   desktopPluginConfigs?: Record<string, Record<string, unknown>>;
+  conflictingTeamPluginIds?: string[];
   refreshedAt: number;
 }
 

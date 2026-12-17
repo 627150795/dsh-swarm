@@ -166,6 +166,8 @@ if (argv.includes("--dump-config")) {
       deepseek-v4-pro: high
     imageModelIds:
       - deepseek-v4.1-flash
+- id: tool-agent-team
+  name: '@deepseek-ai/dsh-experimental-tool-agent-team'
 \`;
   process.stdout.write(yamlOut);
   process.exit(0);
@@ -257,6 +259,12 @@ async function main() {
   if (prompt.includes("[TEST_STALL]")) {
     // 故意不产出任何后续 stdout 事件，让看门狗捕捉
     setTimeout(() => process.exit(0), 120000);
+    return;
+  }
+
+  if (prompt.includes("[TEST_WAIT_AGENT_STUCK]")) {
+    emit({ type: "tool_call", tool: "wait_agent", input: { timeout: 600 } });
+    setTimeout(() => process.exit(0), 30000);
     return;
   }
 
@@ -839,6 +847,74 @@ async function main() {
     assert.ok(history.lastIndexOf("[stopped]") > history.lastIndexOf("[done]"));
     recordPass("boundary9-closeout", "mock DSH → real stdio MCP worker → daemon; missing, self-review, wrong SHA, rejected verdict, changed artifact, rework and stopped/restart cases passed");
 
+    // ---------------------------------------------------------
+    // 边界 10（Issue #1 回归）：禁用 tool-agent-team + 全角/尾缀 @mention + wait_agent 自动抢占唤醒
+    // ---------------------------------------------------------
+    const convIssue1 = "eeeeeeee-5555-4555-8555-555555555555";
+    await runCli(testEnv, {
+      action: "new",
+      title: "Swarm-Issue1",
+      conversationId: convIssue1,
+      workspaceRoot: envPaths.repoDir,
+    });
+    await runCli(testEnv, {
+      action: "add",
+      conversationId: convIssue1,
+      name: "workerb",
+      brief: "[TEST_WAIT_AGENT_STUCK]",
+      workspaceRoot: envPaths.repoDir,
+    });
+
+    const latestApiJson = JSON.parse(readFileSync(daemonJsonPath, "utf8"));
+    const liveApiUrl = latestApiJson.apiUrl;
+    let issue1SwarmId = "";
+    let sawWaitAgent = false;
+    for (let i = 0; i < 40; i++) {
+      const uiPayload = (await postAdmin(liveApiUrl, "app_get_state", {})).structured;
+      issue1SwarmId = uiPayload.swarm.id;
+      const wb = uiPayload.workers.find((w) => w.name === "workerb");
+      if (wb && wb.status === "working" && /wait_agent/.test(wb.currentActivity || "")) {
+        sawWaitAgent = true;
+        break;
+      }
+      await sleep(100);
+    }
+    assert.ok(sawWaitAgent, "workerb 应进入 wait_agent 阻塞活动状态");
+
+    const patchFile = join(envPaths.dataDir, "patches", issue1SwarmId, "workerb.patch.yml");
+    const patchYaml = readFileSync(patchFile, "utf8");
+    assert.match(patchYaml, /id:\s*tool-agent-team/);
+    assert.match(patchYaml, /disabled:\s*true/);
+
+    const tPreemptStart = Date.now();
+    await runCli(testEnv, {
+      action: "post",
+      conversationId: convIssue1,
+      content: "＠workerb-请处理 新改动已完成",
+    });
+    const waitPreempt = await runCli(testEnv, {
+      action: "wait",
+      conversationId: convIssue1,
+      timeoutSec: 15,
+    });
+    const preemptElapsed = Date.now() - tPreemptStart;
+    assert.ok(preemptElapsed < 5000, `wait_agent 抢占唤醒应在 5s 内完成，实际耗时 ${preemptElapsed}ms`);
+    assert.match(waitPreempt.stdout, /已回到待命状态/);
+
+    const issue1State = (await postAdmin(liveApiUrl, "app_get_state", { swarmId: issue1SwarmId, traceWorker: "workerb" })).structured;
+    const wbAfter = issue1State.workers.find((w) => w.name === "workerb");
+    assert.equal(wbAfter?.status, "waiting", "抢占唤醒完成后 workerb 应回到 waiting 而非 error");
+    assert.ok(!wbAfter?.lastError, `workerb 不应产生错误: ${wbAfter?.lastError}`);
+    const issue1Board = await runCli(testEnv, ["board", "--conversationId", convIssue1, "--limit", "20"]);
+    assert.ok(!/\[执行异常\]/.test(issue1Board.stdout), "自动抢占 wait_agent 不应产生 [执行异常] 告警");
+    assert.match(issue1Board.stdout, /\[done\] workerb 默认测试任务完成/);
+    const issue1Json = JSON.parse(readFileSync(join(envPaths.dataDir, "swarms", `${issue1SwarmId}.json`), "utf8"));
+    assert.ok(
+      issue1Json.workers.workerb.liveTrace.some((t) => /阻塞在 wait_agent/.test(t.summary)),
+      "liveTrace 应记录 wait_agent 自动抢占日志",
+    );
+    recordPass("边界10-Issue1_wait_agent抢占与mention解析", `禁用 tool-agent-team、全角＠与尾缀-解析、wait_agent 抢占唤醒在 ${preemptElapsed}ms 内完成`);
+
     // 读出新拉起的测试 daemon pid 以便 finally 清理
     try {
       const latestDaemon = JSON.parse(readFileSync(daemonJsonPath, "utf8"));
@@ -847,7 +923,7 @@ async function main() {
       // ignore
     }
 
-    console.log(`\n=== ALL ${results.length}/9 BOUNDARY TESTS PASSED ===`);
+    console.log(`\n=== ALL ${results.length}/10 BOUNDARY TESTS PASSED ===`);
   } finally {
     if (daemonChild?.pid) forceKillPid(daemonChild.pid);
     try {
